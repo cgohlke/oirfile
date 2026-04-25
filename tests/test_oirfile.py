@@ -29,7 +29,7 @@
 
 """Unittests for the oirfile package.
 
-:Version: 2026.4.18
+:Version: 2026.4.25
 
 """
 
@@ -47,13 +47,14 @@ from xarray import DataArray
 try:
     import fsspec
 except ImportError:
-    fsspec = None  # type: ignore[assignment]
+    fsspec = None
 
 import oirfile
 from oirfile import (
     METADATA,
     OirFile,
     OirFileError,
+    OirReference,
     PoirFile,
     __version__,
     imread,
@@ -386,10 +387,10 @@ def test_oir():
         # coord_units
         coord_units = oir.coord_units
         assert coord_units == {
-            'T': 's',
-            'Z': 'µm',
-            'Y': 'µm',
-            'X': 'µm',
+            'T': 'second',
+            'Z': 'micrometer',
+            'Y': 'micrometer',
+            'X': 'micrometer',
         }
 
         # coord_offsets
@@ -415,6 +416,7 @@ def test_oir():
 
         # reference
         ref = oir.reference
+        assert isinstance(ref, OirReference)
         assert ref is not None
         assert ref.sizes == {'C': 2, 'Y': 512, 'X': 512}
         assert ref.shape == (2, 512, 512)
@@ -435,7 +437,7 @@ def test_oir():
         assert len(ref_coords['Y']) == 512
         assert len(ref_coords['X']) == 512
         ref_units = ref.coord_units
-        assert ref_units == {'Y': 'µm', 'X': 'µm'}
+        assert ref_units == {'Y': 'micrometer', 'X': 'micrometer'}
         ref_offsets = ref.coord_offsets
         assert ref_offsets == {'Y': 0.0, 'X': 0.0}
         ref_scales = ref.coord_scales
@@ -597,7 +599,7 @@ def test_oir_issues3_reference():
         # coord_scales / coord_offsets
         assert oir.coord_offsets['T'] == pytest.approx(0.0)
         assert oir.coord_scales['T'] == pytest.approx(1086.534)
-        assert oir.coord_units['T'] == 's'
+        assert oir.coord_units['T'] == 'second'
 
 
 def test_oir_issues3_line_scan():
