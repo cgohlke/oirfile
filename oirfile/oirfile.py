@@ -37,7 +37,7 @@ produced by Olympus/Evident FluoView fluorescence microscopy software.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.4.18
+:Version: 2026.4.25
 :DOI: `10.5281/zenodo.18916509 <https://doi.org/10.5281/zenodo.18916509>`_
 
 Quickstart
@@ -62,11 +62,16 @@ This revision was tested with the following requirements and dependencies
 - `CPython <https://www.python.org>`_ 3.12.10, 3.13.13, 3.14.4 64-bit
 - `NumPy <https://pypi.org/project/numpy>`_ 2.4.4
 - `Xarray <https://pypi.org/project/xarray>`_ 2026.4.0 (recommended)
-- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.10.8 (optional)
+- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.10.9 (optional)
 - `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.4.11 (optional)
 
 Revisions
 ---------
+
+2026.4.25
+
+- Use full name unit strings in coord_units (breaking).
+- Drop support for numpy 2.0 (SPEC0).
 
 2026.4.18
 
@@ -144,8 +149,9 @@ Coordinates:
 Attributes...
     bitspersample:        12
     colortype:            GrayScale
-    channel_wavelengths:  {'CH1': (None, None), 'CH2': (500.0, 600.0),...
     datetime:             2020-12-23T14:44:50.939+13:00
+    ...
+    channel_wavelengths:  {'CH1': (None, None), 'CH2': (500.0, 600.0),...
 
 View the image and metadata in an OIR file from the console::
 
@@ -155,7 +161,7 @@ View the image and metadata in an OIR file from the console::
 
 from __future__ import annotations
 
-__version__ = '2026.4.18'
+__version__ = '2026.4.25'
 
 __all__ = [
     'FILE_EXTENSIONS',
@@ -289,7 +295,7 @@ class BinaryFile:
         file:
             File name or seekable binary stream.
         mode:
-            File open mode if `file` is a file name.
+            File open mode if ``file`` is a file name.
             If not specified, defaults to 'r'. Files are always opened
             in binary mode.
 
@@ -461,12 +467,12 @@ class OirFile(BinaryFile):
 
     - ``T``: time (timelapse). Coordinates in seconds.
     - ``L``: lambda (spectral / wavelength axis). Coordinates in nm.
-    - ``Z``: depth (z-stack). Coordinates in native units from metadata.
+    - ``Z``: depth (z-stack). Coordinates in micrometers.
     - ``C``: fluorescence channel (one per acquisition channel).
       Coordinate values are channel display names.
     - ``S``: sample (RGB color component, planar). Present instead of ``C``
       when ``colortype`` is ``'RGB'``.
-      Coordinate values are element channel display names.
+      Coordinate values are channel display names.
     - ``Y``: image row. Coordinates in native units (pixel pitch * index).
     - ``X``: image column. Coordinates in native units (pixel pitch * index).
 
@@ -478,7 +484,7 @@ class OirFile(BinaryFile):
         file:
             Name of OIR file or seekable binary stream.
         mode:
-            File open mode if `file` is file name.
+            File open mode if ``file`` is file name.
             The default is 'r'. Files are always opened in binary mode.
         squeeze:
             Also remove acquired dimensions of length one from images.
@@ -1120,22 +1126,22 @@ class OirFile(BinaryFile):
     def coord_units(self) -> dict[str, str]:
         """Coordinate unit strings per axis.
 
-        Map dimension character codes to their unit string.
+        Map dimension character codes to their full name unit string.
         Only axes with numeric coordinates are included.
 
         """
         units: dict[str, str] = {}
         sizes = self.sizes
         if 'T' in sizes:
-            units['T'] = 's'
+            units['T'] = 'second'
         if 'L' in sizes:
-            units['L'] = 'nm'
+            units['L'] = 'nanometer'
         if 'Z' in sizes:
-            units['Z'] = 'µm'
+            units['Z'] = 'micrometer'
         if 'Y' in sizes and self._pixel_length_y > 0:
-            units['Y'] = 'µm'
+            units['Y'] = 'micrometer'
         if 'X' in sizes and self._pixel_length_x > 0:
-            units['X'] = 'µm'
+            units['X'] = 'micrometer'
         return units
 
     @cached_property
@@ -1241,7 +1247,7 @@ class OirFile(BinaryFile):
         """Reference image, or None if not present.
 
         Reference images are full-field overview images stored alongside
-        certain acquisition modes like line or point scans.
+        certain acquisition modes like line scans.
 
         """
         if not self._ref_pixel_map:
@@ -1313,15 +1319,18 @@ class OirFile(BinaryFile):
             'bitspersample': self.bitspersample,
             'colortype': self.colortype,
         }
-
+        if self.datetime is not None:
+            result['datetime'] = self.datetime
+        for key in ('coord_offsets', 'coord_scales', 'coord_units'):
+            if key not in result:
+                value = getattr(self, key)
+                if value:
+                    result[key] = dict(value)
         if self._channels:
             result['channel_wavelengths'] = {
                 ch.name: (ch.start_wavelength, ch.end_wavelength)
                 for ch in self._channels
             }
-
-        if dt := self.datetime:
-            result['datetime'] = dt
 
         return result
 
@@ -1329,7 +1338,7 @@ class OirFile(BinaryFile):
     def xml_metadata(self) -> types.MappingProxyType[METADATA, list[str]]:
         """Metadata XML strings keyed by :py:class:`METADATA` type.
 
-        The dict maps :py:class:`METADATA` integer keys to lists of raw XML
+        The mapping maps :py:class:`METADATA` integer keys to lists of raw XML
         strings for each metadata block type present in the file.
         Most types have one entry; ``METADATA.LUT`` and
         ``METADATA.CAMERAIMAGE`` may have multiple (one per channel);
@@ -1667,6 +1676,11 @@ class OirReference:
     def attrs(self) -> dict[str, Any]:
         """Selected metadata as dict."""
         result: dict[str, Any] = {}
+        for key in ('coord_offsets', 'coord_scales', 'coord_units'):
+            if key not in result:
+                value = getattr(self, key)
+                if value:
+                    result[key] = dict(value)
         if self._line_roi is not None:
             result['line_roi'] = self._line_roi
         return result
@@ -1700,12 +1714,17 @@ class OirReference:
 
     @cached_property
     def coord_units(self) -> dict[str, str]:
-        """Coordinate unit strings per axis."""
+        """Coordinate unit strings per axis.
+
+        Map dimension character codes to their full name unit string.
+        Only axes with numeric coordinates are included.
+
+        """
         units: dict[str, str] = {}
         if self._oir._pixel_length_y > 0:
-            units['Y'] = 'µm'
+            units['Y'] = 'micrometer'
         if self._oir._pixel_length_x > 0:
-            units['X'] = 'µm'
+            units['X'] = 'micrometer'
         return units
 
     @cached_property
@@ -1944,39 +1963,40 @@ def create_output(
 
     Parameters:
         out:
-            Kind of array of `shape` and `dtype` to return:
+            Kind of array of ``shape`` and ``dtype`` to return:
 
-                `None`:
+                ``None``:
                     Return new array.
-                `numpy.ndarray`:
+                ``numpy.ndarray``:
                     Return view of existing array.
-                `'memmap'` or `'memmap:tempdir'`:
+                ``'memmap'`` or ``'memmap:tempdir'``:
                     Return memory-map to array stored in temporary binary file.
-                `str` or open file:
+                ``str`` or open file:
                     Return memory-map to array stored in specified binary file.
         shape:
             Shape of array to return.
         dtype:
             Data type of array to return.
-            If `out` is an existing array, `dtype` must be castable to its
+            If ``out`` is an existing array, ``dtype`` must be castable to its
             data type.
         mode:
             File mode to create memory-mapped array.
             The default is 'w+' to create new, or overwrite existing file for
             reading and writing.
         suffix:
-            Suffix of `NamedTemporaryFile` if `out` is `'memmap'`.
+            Suffix of ``NamedTemporaryFile`` if ``out`` is ``'memmap'``.
             The default is '.memmap'.
         fillvalue:
             Value to initialize output array.
             By default, return uninitialized array.
 
     Returns:
-        NumPy array or memory-mapped array of `shape` and `dtype`.
+        NumPy array or memory-mapped array of ``shape`` and ``dtype``.
 
     Raises:
         ValueError:
-            Existing array cannot be reshaped to `shape` or cast to `dtype`.
+            Existing array cannot be reshaped to ``shape``
+            or cast to ``dtype``.
 
     """
     shape = tuple(shape)
@@ -1995,7 +2015,7 @@ def create_output(
             msg = f'cannot cast {dtype} to {out.dtype}'
             raise ValueError(msg)
         if out.shape != shape:
-            out = out.reshape(shape)
+            out = out.reshape(shape, copy=False)
         if fillvalue is not None:
             out.fill(fillvalue)
         return out
