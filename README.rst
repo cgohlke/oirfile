@@ -10,7 +10,7 @@ produced by Olympus/Evident FluoView fluorescence microscopy software.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.4.18
+:Version: 2026.4.25
 :DOI: `10.5281/zenodo.18916509 <https://doi.org/10.5281/zenodo.18916509>`_
 
 Quickstart
@@ -35,11 +35,16 @@ This revision was tested with the following requirements and dependencies
 - `CPython <https://www.python.org>`_ 3.12.10, 3.13.13, 3.14.4 64-bit
 - `NumPy <https://pypi.org/project/numpy>`_ 2.4.4
 - `Xarray <https://pypi.org/project/xarray>`_ 2026.4.0 (recommended)
-- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.10.8 (optional)
+- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.10.9 (optional)
 - `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.4.11 (optional)
 
 Revisions
 ---------
+
+2026.4.25
+
+- Use full name unit strings in coord_units (breaking).
+- Drop support for numpy 2.0 (SPEC0).
 
 2026.4.18
 
@@ -119,8 +124,9 @@ Read an image and metadata from an OIR file:
     Attributes...
         bitspersample:        12
         colortype:            GrayScale
-        channel_wavelengths:  {'CH1': (None, None), 'CH2': (500.0, 600.0),...
         datetime:             2020-12-23T14:44:50.939+13:00
+        ...
+        channel_wavelengths:  {'CH1': (None, None), 'CH2': (500.0, 600.0),...
 
 View the image and metadata in an OIR file from the console::
 
