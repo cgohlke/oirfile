@@ -37,7 +37,7 @@ produced by Olympus/Evident FluoView fluorescence microscopy software.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.4.25
+:Version: 2026.7.10
 :DOI: `10.5281/zenodo.18916509 <https://doi.org/10.5281/zenodo.18916509>`_
 
 Quickstart
@@ -59,14 +59,22 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.13, 3.14.4 64-bit
-- `NumPy <https://pypi.org/project/numpy>`_ 2.4.4
-- `Xarray <https://pypi.org/project/xarray>`_ 2026.4.0 (recommended)
-- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.10.9 (optional)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.4.11 (optional)
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.14, 3.14.7, 3.15.0b3 64-bit
+- `Numpy <https://pypi.org/project/numpy>`_ 2.5.1
+- `Xarray <https://pypi.org/project/xarray>`_ 2026.7.0 (recommended)
+- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.0 (optional)
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.6.1 (optional)
 
 Revisions
 ---------
+
+2026.7.10
+
+- Fix reading reference images.
+- Fix main image display when file also contains reference image.
+- Add option to memory-map OIR files.
+- Support multifile OIR (#4).
+- Support Python 3.15.
 
 2026.4.25
 
@@ -118,6 +126,10 @@ Image data is organized as up to six dimensions: T (timelapse),
 L (lambda/spectral), Z (z-stack), C/S (channel or RGB sample), Y, and X.
 Each plane is stored as one or more PIXEL blocks identified by a structured
 UID encoding the plane's dimensional indices and channel GUID.
+Large acquisitions may be split across a main OIR file and one or more
+companion files named ``<basename>_00001``, ``_00002``, etc. (no extension).
+Companion files use the same binary format. The main file holds all metadata
+while companions contain additional pixel blocks.
 POIR files are ZIP archives containing one or more OIR files.
 
 This library is not feature-complete. Writing OIR files, compressed pixel
@@ -161,7 +173,7 @@ View the image and metadata in an OIR file from the console::
 
 from __future__ import annotations
 
-__version__ = '2026.4.25'
+__version__ = '2026.7.10'
 
 __all__ = [
     'FILE_EXTENSIONS',
@@ -175,16 +187,21 @@ __all__ = [
     'imread',
 ]
 
+import collections
 import collections.abc
 import contextlib
 import dataclasses
 import enum
 import io
+import logging
 import math
+import mmap
 import os
 import re
 import struct
 import sys
+import threading
+import time
 import types
 import zipfile
 from functools import cached_property
@@ -210,6 +227,8 @@ def imread(
     /,
     *,
     name: str | int | None = ...,
+    memmap: bool = False,
+    multifile: bool = ...,
     squeeze: bool = True,
     asxarray: Literal[False] = ...,
     out: OutputType = None,
@@ -222,6 +241,8 @@ def imread(
     /,
     *,
     name: str | int | None = ...,
+    memmap: bool = False,
+    multifile: bool = ...,
     squeeze: bool = True,
     asxarray: Literal[True] = ...,
     out: OutputType = None,
@@ -233,6 +254,8 @@ def imread(
     /,
     *,
     name: str | int | None = None,
+    memmap: bool = False,
+    multifile: bool = False,
     squeeze: bool = True,
     asxarray: bool = False,
     out: OutputType = None,
@@ -245,7 +268,14 @@ def imread(
         name:
             Select OIR file from POIR archive by name (str) or index (int).
             If ``None``, return the first OIR file in the archive.
-            Ignored for plain OIR files.
+            Ignored for OIR files.
+        memmap:
+            Map file into memory.
+            Ignored if memory mapping is not available or if the stream does
+            not support it.
+        multifile:
+            Read OIR files split across companion files.
+            Ignored for POIR archives.
         squeeze:
             Remove acquired dimensions of length one from image.
         asxarray:
@@ -263,15 +293,25 @@ def imread(
     if isinstance(file, (str, os.PathLike)):
         is_poir = os.path.splitext(file)[-1].lower() == '.poir'
     elif hasattr(file, 'read') and hasattr(file, 'seek'):
-        pos = file.tell()
-        magic = file.read(4)
-        file.seek(pos)
-        is_poir = magic == b'PK\x03\x04'
+        try:
+            pos = (
+                file.tell()
+                if hasattr(file, 'tell')
+                else file.seek(0, os.SEEK_CUR)
+            )
+            magic = file.read(4)
+            file.seek(pos)
+            is_poir = magic == b'PK\x03\x04'
+        except Exception:
+            is_poir = False
     else:
         is_poir = False
 
     if is_poir:
         with PoirFile(file, squeeze=squeeze) as pf:
+            if len(pf) == 0:
+                msg = 'POIR archive contains no OIR files'
+                raise OirFileError(msg)
             if name is None:
                 oir = next(iter(pf.values()))
             elif isinstance(name, int):
@@ -280,7 +320,9 @@ def imread(
                 oir = pf[name]
             return oir.asxarray(out=out) if asxarray else oir.asarray(out=out)
 
-    with OirFile(file, squeeze=squeeze) as oir:
+    with OirFile(
+        file, multifile=multifile, memmap=memmap, squeeze=squeeze
+    ) as oir:
         return oir.asxarray(out=out) if asxarray else oir.asarray(out=out)
 
 
@@ -296,8 +338,18 @@ class BinaryFile:
             File name or seekable binary stream.
         mode:
             File open mode if ``file`` is a file name.
-            If not specified, defaults to 'r'. Files are always opened
+            If not specified, defaults to ``'r'``. Files are always opened
             in binary mode.
+        memmap:
+            Map file into memory.
+            Ignored if memory mapping is not available or if the stream does
+            not support it.
+
+    Notes:
+        Memory mapping can improve random-access read performance on large
+        files or repeated reads of the same file regions by reducing syscall
+        overhead and data copying.
+        For sequential one-pass reads, regular buffered I/O may be faster.
 
     Raises:
         TypeError:
@@ -309,10 +361,13 @@ class BinaryFile:
     """
 
     _fh: IO[bytes]
+    _mm: mmap.mmap | None
+    _mv: memoryview | None  # view of _mm
     _path: str  # absolute path of file
     _name: str  # name of file or handle
     _close: bool  # file needs to be closed
     _closed: bool  # file is closed
+    _lock: contextlib.AbstractContextManager[Any]
     _ext: ClassVar[set[str]] = set()  # valid extensions, empty for any
 
     def __init__(
@@ -321,12 +376,16 @@ class BinaryFile:
         /,
         *,
         mode: Literal['r', 'r+'] | None = None,
+        memmap: bool = False,
     ) -> None:
 
+        self._mm = None
+        self._mv = None
         self._path = ''
         self._name = 'Unnamed'
         self._close = False
         self._closed = False
+        self._lock = contextlib.nullcontext()
 
         if isinstance(file, (str, os.PathLike)):
             ext = os.path.splitext(file)[-1].lower()
@@ -390,6 +449,23 @@ class BinaryFile:
         else:
             self._name = type(file).__name__
 
+        if memmap:
+            _fh: Any = self._fh
+            if isinstance(_fh, mmap.mmap):
+                self._mm = _fh
+                self._mv = memoryview(self._mm)
+            else:
+                try:
+                    access = (
+                        mmap.ACCESS_WRITE
+                        if self._fh.writable()
+                        else mmap.ACCESS_READ
+                    )
+                    self._mm = mmap.mmap(self._fh.fileno(), 0, access=access)
+                    self._mv = memoryview(self._mm)
+                except OSError:
+                    pass
+
     @property
     def filehandle(self) -> IO[bytes]:
         """File handle."""
@@ -397,17 +473,17 @@ class BinaryFile:
 
     @property
     def filepath(self) -> str:
-        """Absolute path to file, or empty string if unavailable."""
+        """Absolute path to file, or empty string if no path is available."""
         return self._path
 
     @property
     def filename(self) -> str:
-        """Name of file, or empty if no path is available."""
+        """Basename of file path, or empty string if no path is available."""
         return os.path.basename(self._path)
 
     @property
     def dirname(self) -> str:
-        """Directory containing file, or empty if no path is available."""
+        """Directory containing file, or empty string if no path available."""
         return os.path.dirname(self._path)
 
     @property
@@ -425,6 +501,176 @@ class BinaryFile:
         return {'name': self.name, 'filepath': self.filepath}
 
     @property
+    def lock(self) -> contextlib.AbstractContextManager[Any]:
+        """Lock for thread-safe file access."""
+        return self._lock
+
+    def set_lock(self, enabled: bool, /) -> None:  # noqa: FBT001
+        """Enable or disable thread-safe file access.
+
+        Parameters:
+            enabled:
+                If true, use a threading.RLock, else a no-op lock.
+                Has no effect when memory-mapped I/O is active.
+
+        """
+        if self._mm is not None:
+            return
+        self._lock = threading.RLock() if enabled else contextlib.nullcontext()
+
+    def _write_at(
+        self, offset: int, data: bytes | bytearray | memoryview, /
+    ) -> None:
+        """Write bytes to file at given offset.
+
+        Parameters:
+            offset: Byte offset from start of file.
+            data: Data to write.
+
+        """
+        if self._mm is not None and self.writable:
+            # writable mmap: direct slice write, no cursor movement
+            self._mm[offset : offset + len(data)] = data
+        else:
+            with self._lock:
+                self._fh.seek(offset)
+                self._fh.write(data)
+
+    def _read_at(self, offset: int, size: int, /) -> bytes | memoryview:
+        """Read bytes from file at given offset.
+
+        For memory-mapped files, returned bytes are exposed as a
+        ``memoryview`` of the mapping. Keeping that view alive may keep
+        the memory map (and associated file resources/lock) alive.
+
+        Parameters:
+            offset: Byte offset from start of file.
+            size: Number of bytes to read.
+
+        """
+        mv = self._mv
+        if mv is not None:
+            return mv[offset : offset + size]
+        fh = self._fh
+        with self._lock:
+            fh.seek(offset)
+            return fh.read(size)
+
+    def _read_array(
+        self,
+        offset: int,
+        count: int,
+        dtype: DTypeLike,
+        *,
+        copy: bool = False,
+        writable: bool = False,
+        truncate: bool | None = False,
+    ) -> NDArray[Any]:
+        """Read numpy array from file at given offset.
+
+        For memory-mapped files, returned data are exposed directly as a
+        NumPy array view of the mapping (zero copy). Keeping that array alive
+        may keep the memory map (and associated file resources/lock) alive.
+
+        Parameters:
+            offset:
+                Byte offset from start of file.
+            count:
+                Number of elements to read. If ``-1``, read to end of file.
+            dtype:
+                Array element type.
+            copy:
+                If true, always return a detached copy in main memory.
+                For memory-mapped files, bypass the direct-view fast path.
+            writable:
+                By default, return read-only array from memory-mapped file.
+                Prevents accidental modification of underlying writable file.
+                Has no effect for non-memory-mapped files (always writeable).
+            truncate:
+                Allow partial reads of array.
+                If None, log error on partial read.
+
+        """
+        dtype = numpy.dtype(dtype)
+        itemsize = dtype.itemsize
+        if offset < 0:
+            msg = f'{offset=} < 0'
+            raise ValueError(msg)
+        if count < -1:
+            msg = f'{count=} < -1'
+            raise ValueError(msg)
+
+        mv = self._mv
+        if mv is not None:
+            if count == -1:
+                count = max(0, (len(mv) - offset) // itemsize)
+            nbytes = count * itemsize
+            size = min(nbytes, max(0, len(mv) - offset))
+            n = size - size % itemsize
+            array = numpy.frombuffer(
+                mv[offset : offset + n],
+                dtype,
+            )
+            if copy:
+                array = array.copy()
+            elif not writable and array.flags.writeable:
+                array.flags.writeable = False
+        elif count > -1:
+            fh = self._fh
+            nbytes = count * itemsize
+            array = numpy.empty(count, dtype)
+            with self._lock:
+                fh.seek(offset)
+                n = fh.readinto(array.data)  # type: ignore[attr-defined]
+        else:
+            fh = self._fh
+            with self._lock:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                count = max(0, (size - offset) // itemsize)
+                nbytes = count * itemsize
+                array = numpy.empty(count, dtype)
+                fh.seek(offset)
+                n = fh.readinto(array.data)  # type: ignore[attr-defined]
+
+        if n != nbytes:
+            array = array[: n // itemsize]
+            msg = f'expected {count} items, got {n // itemsize}'
+            if truncate is None:
+                logging.getLogger(__name__.split('.', 1)[0]).error(msg)
+            elif not truncate:
+                raise ValueError(msg)
+
+        return array
+
+    @cached_property
+    def filesize(self) -> int:
+        """Size of file in bytes."""
+        if self._mm is not None:
+            return len(self._mm)
+        fh = self._fh
+        try:
+            return os.fstat(fh.fileno()).st_size
+        except (AttributeError, io.UnsupportedOperation, OSError):
+            pass
+        with self._lock:
+            pos = fh.tell()
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(pos)
+        return size
+
+    @property
+    def writable(self) -> bool:
+        """File is open for writing."""
+        return self._fh.writable()
+
+    @property
+    def memmapped(self) -> bool:
+        """File is memory-mapped."""
+        return self._mm is not None
+
+    @property
     def closed(self) -> bool:
         """File is closed."""
         return self._closed
@@ -432,6 +678,10 @@ class BinaryFile:
     def close(self) -> None:
         """Close file."""
         self._closed = True  # always report file as closed
+        self._mv = None  # do not release(), threads may hold local refs
+        if self._mm is not None and self._mm is not self._fh:  # type: ignore[comparison-overlap]
+            with contextlib.suppress(Exception):
+                self._mm.close()
         if self._close:
             with contextlib.suppress(Exception):
                 self._fh.close()
@@ -449,6 +699,40 @@ class BinaryFile:
 
     def __repr__(self) -> str:
         return f'<{self.__class__.__name__} {self._name!r}>'
+
+
+class FileCache:
+    """LRU cache of open file handles."""
+
+    __slots__ = ('_files', '_memmap', '_size')
+
+    _size: int
+    _memmap: bool
+    _files: collections.OrderedDict[str, BinaryFile]
+
+    def __init__(self, size: int = 8, *, memmap: bool = False) -> None:
+        self._size = max(1, size)
+        self._memmap = memmap
+        self._files = collections.OrderedDict()
+
+    def read(self, path: str, /, offset: int, size: int) -> bytes | memoryview:
+        """Return bytes from file at offset, opening file if not cached."""
+        if path in self._files:
+            self._files.move_to_end(path)
+        else:
+            if len(self._files) >= self._size:
+                _, fh = self._files.popitem(last=False)
+                with contextlib.suppress(Exception):
+                    fh.close()
+            self._files[path] = BinaryFile(path, memmap=self._memmap)
+        return self._files[path]._read_at(offset, size)
+
+    def close(self) -> None:
+        """Close and clear all cached files."""
+        for fh in self._files.values():
+            with contextlib.suppress(Exception):
+                fh.close()
+        self._files.clear()
 
 
 @final
@@ -482,10 +766,18 @@ class OirFile(BinaryFile):
 
     Parameters:
         file:
-            Name of OIR file or seekable binary stream.
+            File name or seekable binary stream.
         mode:
-            File open mode if ``file`` is file name.
-            The default is 'r'. Files are always opened in binary mode.
+            File open mode if ``file`` is a file name.
+            If not specified, defaults to ``'r'``. Files are always opened
+            in binary mode.
+        multifile:
+            Read OIR files split across companion files.
+            Ignored for POIR archives.
+        memmap:
+            Map file into memory.
+            Ignored if memory mapping is not available or if the stream does
+            not support it.
         squeeze:
             Also remove acquired dimensions of length one from images.
 
@@ -498,12 +790,16 @@ class OirFile(BinaryFile):
     _frame: OirFrameProperties
     _channels: list[OirChannel]
     _pixel_map: dict[
-        tuple[int, int, int, str], list[tuple[int, int]]
-    ]  # (t, l, z, chan) -> [(offset, length), ...]
+        tuple[int, int, int, str], list[tuple[int, int, int]]
+    ]  # (t, l, z, chan) -> [(file_index, offset, length), ...]
     _ref_pixel_map: dict[
         str, list[tuple[int, int]]
     ]  # chan_guid -> [(offset, length), ...]
+    _companion_files: list[str]  # paths of companion files
+    _file_cache: FileCache | None  # open companion files
     _bmp_block: tuple[int, int] | None  # (offset, length) or None
+    _ref_depth: int  # reference image bytes per sample, 0 = use main
+    _ref_size: tuple[int, int]  # reference image (width, height), 0 = unknown
     _line_roi: tuple[float, float, float, float] | None
     _frame_positions: dict[str, list[float]]  # axis_type -> [position, ...]
     _axis_info: dict[
@@ -519,14 +815,20 @@ class OirFile(BinaryFile):
         file: str | os.PathLike[Any] | IO[bytes],
         /,
         *,
-        squeeze: bool = True,
         mode: Literal['r', 'r+'] | None = None,
+        multifile: bool = True,
+        memmap: bool = False,
+        squeeze: bool = True,
     ) -> None:
-        super().__init__(file, mode=mode)
+        super().__init__(file, mode=mode, memmap=memmap)
 
         self._squeeze = bool(squeeze)
+        self._companion_files = []
+        self._file_cache = None
         try:
             self._parse()
+            if multifile:
+                self._load_companion_files()
         except OirFileError:
             self.close()
             raise
@@ -536,24 +838,20 @@ class OirFile(BinaryFile):
 
     def _parse(self) -> None:
         """Parse OIR file header, block index, and metadata."""
-        fh = self._fh
-        fh.seek(0)
-
         # header
-        header = fh.read(48)
+        header = self._read_at(0, 48)
         if len(header) < 48:
             msg = f'not an OIR file, invalid {header=!r}'
             raise OirFileError(msg)
-        magic = header[:16]
+        magic = bytes(header[:16])
         if magic != b'OLYMPUSRAWFORMAT':
-            msg = f'not an OIR file, invalid magic {magic!r}'
+            msg = f'not an OIR file, invalid {magic=!r}'
             raise OirFileError(msg)
         # header[16:32]  # unknown fields (12, 0, 1, 2)
         file_size, index_pos = struct.unpack('<QQ', header[32:48])
 
         # block index: read from index_pos to end of file in one shot
-        fh.seek(index_pos)
-        index_data = fh.read(file_size - index_pos)
+        index_data = self._read_at(index_pos, file_size - index_pos)
         # index_data[0:4]  # 0xFFFFFFFF marker
         n = (len(index_data) - 4) // 8
         block_offsets: list[int] = []
@@ -563,7 +861,7 @@ class OirFile(BinaryFile):
             block_offsets.append(offset)
 
         # read block headers and categorize
-        uid_pixel_pairs: list[tuple[str, int, int]] = []
+        uid_pixel_pairs: list[tuple[str, int, int, int]] = []
         frame_props_list: list[str] = []
         xml_metadata: dict[METADATA, list[str]] = {}
         self._bmp_block = None
@@ -571,25 +869,27 @@ class OirFile(BinaryFile):
         i = 0
         while i < len(block_offsets):
             off = block_offsets[i]
-            fh.seek(off)
-            length, btype = struct.unpack('<II', fh.read(8))
+            # read block header (8) + UID meta (12)
+            # non-UID blocks only use the first 8 bytes
+            header = self._read_at(off, 20)
+            length, btype = struct.unpack('<II', header[:8])
 
             if btype == BLOCK.UID:
-                _, _, uid_len = struct.unpack('<III', fh.read(12))
-                uid = fh.read(uid_len).decode('ascii')
+                _, _, uid_len = struct.unpack('<III', header[8:20])
+                uid = bytes(self._read_at(off + 20, uid_len)).decode('ascii')
                 # next block in index should be the paired pixel block
                 if i + 1 < len(block_offsets):
                     next_off = block_offsets[i + 1]
-                    fh.seek(next_off)
-                    plen, ptype = struct.unpack('<II', fh.read(8))
+                    data = self._read_at(next_off, 8)
+                    plen, ptype = struct.unpack('<II', data)
                     if ptype == BLOCK.PIXEL:
-                        uid_pixel_pairs.append((uid, next_off + 8, plen))
+                        uid_pixel_pairs.append((uid, 0, next_off + 8, plen))
                         i += 2
                         continue
                 i += 1
 
             elif btype == BLOCK.FRAMEPROPERTIES:
-                content = fh.read(length)
+                content = bytes(self._read_at(off + 8, length))
                 xml_start = content.find(b'<?xml')
                 if xml_start >= 0:
                     frame_props_list.append(
@@ -598,7 +898,7 @@ class OirFile(BinaryFile):
                 i += 1
 
             elif btype == BLOCK.METADATA:
-                content = fh.read(length)
+                content = bytes(self._read_at(off + 8, length))
                 # find all XML blocks within metadata content
                 xml_marker = b'<?xml'
                 start = 0
@@ -671,6 +971,7 @@ class OirFile(BinaryFile):
         # parse lsmimage metadata
         self._xml_metadata = xml_metadata
         self._parse_lsmimage()
+        self._parse_cameraimage()
 
         # build pixel map from UIDs
         self._parse_uids(uid_pixel_pairs)
@@ -678,7 +979,147 @@ class OirFile(BinaryFile):
         # extract per-frame coordinates
         self._parse_frame_coords(frame_props_list)
 
-    def _parse_frame_properties(self, frame_props: list[str]) -> None:
+    def _load_companion_files(self) -> None:
+        """Load companion file pixel data and frame positions."""
+        if not self._path or not self._path.lower().endswith('.oir'):
+            return
+        prefix = os.path.splitext(self._path)[0]
+        i = 1
+        while True:
+            companion = f'{prefix}_{i:05d}'
+            try:
+                pairs, frame_props = self._read_companion_blocks(companion, i)
+            except FileNotFoundError:
+                break
+            for uid, file_index, pixel_offset, pixel_length in pairs:
+                match = UID_PATTERN.match(uid)
+                if match is None:
+                    continue
+                l_str, z_str, t_str, _a, _b, chan_guid, _blk = match.groups()
+                l_idx = int(l_str) if l_str else 0
+                z_idx = int(z_str) if z_str else 0
+                t_idx = int(t_str) if t_str else 0
+                key = (t_idx, l_idx, z_idx, chan_guid)
+                if key not in self._pixel_map:
+                    self._pixel_map[key] = []
+                self._pixel_map[key].append(
+                    (file_index, pixel_offset, pixel_length)
+                )
+            for xml in frame_props:
+                root = ElementTree.fromstring(xml)
+                for elem in root.iter():
+                    tag = (
+                        elem.tag.split('}')[-1]
+                        if '}' in elem.tag
+                        else elem.tag
+                    )
+                    if tag != 'axisValue':
+                        continue
+                    axis_type = ''
+                    position = 0.0
+                    for child in elem:
+                        ctag = (
+                            child.tag.split('}')[-1]
+                            if '}' in child.tag
+                            else child.tag
+                        )
+                        if ctag == 'axisType' and child.text:
+                            axis_type = child.text.strip()
+                        elif ctag == 'position' and child.text:
+                            position = float(child.text.strip())
+                    if axis_type:
+                        if axis_type not in self._frame_positions:
+                            self._frame_positions[axis_type] = []
+                        self._frame_positions[axis_type].append(position)
+            self._companion_files.append(companion)
+            i += 1
+        if self._companion_files:
+            self._file_cache = FileCache(
+                size=max(8, len(self._companion_files) + 1),
+                memmap=self.memmapped,
+            )
+
+    def _read_companion_blocks(
+        self, path: str, file_index: int, /
+    ) -> tuple[list[tuple[str, int, int, int]], list[str]]:
+        """Read UID/pixel pairs and frame properties from companion file.
+
+        Parameters:
+            path:
+                Absolute path to companion OIR file.
+            file_index:
+                File index (one-based) used to tag pixel block locations.
+
+        Returns:
+            Tuple of (uid_pixel_pairs, frame_props).
+
+        """
+        uid_pixel_pairs: list[tuple[str, int, int, int]] = []
+        frame_props: list[str] = []
+        try:
+            with BinaryFile(path, memmap=self.memmapped) as bf:
+                header = bf._read_at(0, 48)
+                if len(header) < 48 or header[:16] != b'OLYMPUSRAWFORMAT':
+                    logger().warning(
+                        'companion %r is not a valid OIR file', path
+                    )
+                    return [], []
+                file_size, index_pos = struct.unpack('<QQ', header[32:48])
+                index_data = bf._read_at(index_pos, file_size - index_pos)
+                n = (len(index_data) - 4) // 8
+                block_offsets: list[int] = []
+                for (offset,) in struct.iter_unpack(
+                    '<Q', index_data[4 : 4 + n * 8]
+                ):
+                    if offset == 0 or offset > file_size:
+                        break
+                    block_offsets.append(offset)
+                i = 0
+                while i < len(block_offsets):
+                    off = block_offsets[i]
+                    # read block header (8) + UID meta (12)
+                    # non-UID blocks only use the first 8 bytes
+                    header = bf._read_at(off, 20)
+                    if len(header) < 8:
+                        break
+                    length, btype = struct.unpack('<II', header[:8])
+                    if btype == BLOCK.UID:
+                        if len(header) < 20:
+                            i += 1
+                            continue
+                        _, _, uid_len = struct.unpack('<III', header[8:20])
+                        uid = bytes(bf._read_at(off + 20, uid_len)).decode(
+                            'ascii'
+                        )
+                        if i + 1 < len(block_offsets):
+                            next_off = block_offsets[i + 1]
+                            pdata = bf._read_at(next_off, 8)
+                            if len(pdata) == 8:
+                                plen, ptype = struct.unpack('<II', pdata)
+                                if ptype == BLOCK.PIXEL:
+                                    uid_pixel_pairs.append(
+                                        (uid, file_index, next_off + 8, plen)
+                                    )
+                                    i += 2
+                                    continue
+                        i += 1
+                    elif btype == BLOCK.FRAMEPROPERTIES:
+                        content = bytes(bf._read_at(off + 8, length))
+                        xml_start = content.find(b'<?xml')
+                        if xml_start >= 0:
+                            frame_props.append(
+                                content[xml_start:].decode('utf-8')
+                            )
+                        i += 1
+                    else:
+                        i += 1
+        except FileNotFoundError:
+            raise
+        except (OSError, struct.error) as exc:
+            logger().warning('cannot read companion %r: %s', path, exc)
+        return uid_pixel_pairs, frame_props
+
+    def _parse_frame_properties(self, frame_props: list[str], /) -> None:
         """Extract image dimensions from first FrameProperties XML."""
         if not frame_props:
             # metadata-only file (e.g., Map files)
@@ -728,6 +1169,53 @@ class OirFile(BinaryFile):
             colortype=colortype,
             dtype=dtype,
         )
+
+    def _parse_cameraimage(self) -> None:
+        """Parse cameraimage and imagedefinition metadata."""
+        self._ref_depth = 0
+        self._ref_size = (0, 0)
+
+        # depth from elementChannel in CAMERAIMAGE
+        xmls = self._xml_metadata.get(METADATA.CAMERAIMAGE)
+        if xmls:
+            for xml in xmls:
+                root = ElementTree.fromstring(xml)
+                for elem in root.iter():
+                    tag = (
+                        elem.tag.split('}')[-1]
+                        if '}' in elem.tag
+                        else elem.tag
+                    )
+                    if tag == 'elementChannel':
+                        for child in elem:
+                            ctag = (
+                                child.tag.split('}')[-1]
+                                if '}' in child.tag
+                                else child.tag
+                            )
+                            if ctag == 'depth' and child.text:
+                                depth = int(child.text.strip())
+                                if depth > 0:
+                                    self._ref_depth = depth
+                                    break
+                    if self._ref_depth:
+                        break
+                if self._ref_depth:
+                    break
+
+        # reference image dimensions from IMAGEDEFINITION
+        ids = self._xml_metadata.get(METADATA.IMAGEDEFINITION)
+        if ids:
+            root = ElementTree.fromstring(ids[0])
+            w = h = 0
+            for elem in root.iter():
+                tag = elem.tag.split('}')[-1] if '}' in elem.tag else elem.tag
+                if tag == 'width' and elem.text and not w:
+                    w = int(elem.text.strip())
+                elif tag == 'height' and elem.text and not h:
+                    h = int(elem.text.strip())
+            if w > 0 and h > 0:
+                self._ref_size = (w, h)
 
     def _parse_lsmimage(self) -> None:
         """Parse lsmimage metadata XML for channel and axis info."""
@@ -858,15 +1346,16 @@ class OirFile(BinaryFile):
 
     def _parse_uids(
         self,
-        uid_pixel_pairs: list[tuple[str, int, int]],
+        uid_pixel_pairs: list[tuple[str, int, int, int]],
+        /,
     ) -> None:
         """Parse UIDs and build pixel data mapping."""
         self._pixel_map = {}
         self._ref_pixel_map = {}
 
-        for uid, pixel_offset, pixel_length in uid_pixel_pairs:
+        for uid, file_index, pixel_offset, pixel_length in uid_pixel_pairs:
             if uid.startswith('REF_'):
-                # REF_LSM0_<guid>_<block>
+                # REF_LSM0_<guid>_<block>; always in main file (file_index==0)
                 parts = uid.split('_')
                 if len(parts) >= 4:
                     # guid is parts[2:-1] joined (guid contains dashes)
@@ -890,12 +1379,14 @@ class OirFile(BinaryFile):
             key = (t_idx, l_idx, z_idx, chan_guid)
             if key not in self._pixel_map:
                 self._pixel_map[key] = []
-            self._pixel_map[key].append((pixel_offset, pixel_length))
+            self._pixel_map[key].append(
+                (file_index, pixel_offset, pixel_length)
+            )
 
         # sort blocks within each plane by original order
         # (they are already in order from the block index)
 
-    def _parse_frame_coords(self, frame_props: list[str]) -> None:
+    def _parse_frame_coords(self, frame_props: list[str], /) -> None:
         """Extract per-frame axis positions from FrameProperties blocks."""
         self._frame_positions = {}
 
@@ -997,7 +1488,7 @@ class OirFile(BinaryFile):
         # Compute actual Y from total pixel data bytes across all blocks.
         if self._frame.width > 0 and self._frame.depth > 0:
             max_actual_height = max(
-                sum(length for _, length in blocks)
+                sum(length for _, _, length in blocks)
                 // (self._frame.width * self._frame.depth)
                 for blocks in self._pixel_map.values()
             )
@@ -1049,7 +1540,7 @@ class OirFile(BinaryFile):
 
         if 'T' in sizes:
             positions = self._frame_positions.get('TIMELAPSE')
-            if positions:
+            if positions and len(set(positions)) >= sizes['T']:
                 # Each FrameProperties block records a position once per
                 # channel, so multi-channel files repeat the same timestamp
                 # for every channel at that timepoint. Deduplicate before
@@ -1067,7 +1558,7 @@ class OirFile(BinaryFile):
 
         if 'L' in sizes:
             positions = self._frame_positions.get('LAMBDA')
-            if positions:
+            if positions and len(set(positions)) >= sizes['L']:
                 l_coords = sorted(set(positions))
                 result['L'] = numpy.array(l_coords[: sizes['L']])
             else:
@@ -1081,7 +1572,7 @@ class OirFile(BinaryFile):
 
         if 'Z' in sizes:
             positions = self._frame_positions.get('ZSTACK')
-            if positions:
+            if positions and len(set(positions)) >= sizes['Z']:
                 # Same deduplication as T: each Z position is recorded once
                 # per channel, so collapse repeats before sorting.
                 z_coords = sorted(set(positions))
@@ -1253,27 +1744,53 @@ class OirFile(BinaryFile):
         if not self._ref_pixel_map:
             return None
 
+        # determine reference image depth and dtype
+        # REF_CAMERA blocks use the camera's own depth,
+        # not the main image depth
+        ref_depth = (
+            self._ref_depth if self._ref_depth > 0 else self._frame.depth
+        )
+        if ref_depth <= 1:
+            ref_dtype: numpy.dtype[Any] = numpy.dtype('<u1')
+        elif ref_depth <= 2:
+            ref_dtype = numpy.dtype('<u2')
+        elif ref_depth <= 4:
+            ref_dtype = numpy.dtype('<f4')
+        else:
+            ref_dtype = numpy.dtype(f'<u{ref_depth}')
+
         # compute height and width from total pixel count of first channel
         first_blocks = next(iter(self._ref_pixel_map.values()))
         total_bytes = sum(length for _, length in first_blocks)
-        total_pixels = total_bytes // self._frame.depth
+        total_pixels = total_bytes // ref_depth
         if total_pixels == 0:
             return None
 
-        # try perfect square first, then fall back to main frame width
+        # use IMAGEDEFINITION dimensions when available and consistent
         sq = math.isqrt(total_pixels)
-        if sq * sq == total_pixels:
+        ref_w, ref_h = self._ref_size
+        if ref_w > 0 and ref_h > 0 and ref_w * ref_h == total_pixels:
+            width = ref_w
+            height = ref_h
+        elif sq * sq == total_pixels:
+            # square image
             width = sq
             height = sq
+        elif self._frame.height > 0 and total_pixels % self._frame.height == 0:
+            # matching height: scan lines match between LSM and camera
+            height = self._frame.height
+            width = total_pixels // self._frame.height
         elif self._frame.width > 0 and total_pixels % self._frame.width == 0:
+            # fall back to frame width as row stride
             width = self._frame.width
             height = total_pixels // self._frame.width
         else:
+            # no divisor match; treat as single row
             width = total_pixels
             height = 1
 
         return OirReference(
-            self, height, width, self._ref_pixel_map, self._line_roi
+            self, height, width, self._ref_pixel_map, self._line_roi, ref_dtype
         )
 
     @cached_property
@@ -1286,9 +1803,7 @@ class OirFile(BinaryFile):
         """
         if self._bmp_block is None:
             return None
-        offset, length = self._bmp_block
-        self._fh.seek(offset)
-        data = self._fh.read(length)
+        data = bytes(self._read_at(*self._bmp_block))
         # strip OIR-specific 'BMP ' 4-byte prefix
         if data[:4] == b'BMP ':
             data = data[4:]
@@ -1360,6 +1875,19 @@ class OirFile(BinaryFile):
                 return e.text.strip()
         return None
 
+    @property
+    def companion_files(self) -> tuple[str, ...]:
+        """Absolute paths of companion OIR files, if any."""
+        return tuple(self._companion_files)
+
+    @override
+    def close(self) -> None:
+        """Close file and all open companion files."""
+        if self._file_cache is not None:
+            self._file_cache.close()
+            self._file_cache = None
+        super().close()
+
     def asarray(self, *, out: OutputType = None) -> NDArray[Any]:
         """Return image data as NumPy array.
 
@@ -1383,11 +1911,10 @@ class OirFile(BinaryFile):
             return numpy.zeros(self.shape, self._frame.dtype)
 
         shape = tuple(sizes.values())
-        data = create_output(
+        out = create_output(
             out, shape=shape, dtype=self._frame.dtype, fillvalue=0
         )
 
-        fh = self._fh
         channel_guids = self._get_ordered_channel_guids()
 
         # determine dimension indices
@@ -1433,12 +1960,23 @@ class OirFile(BinaryFile):
 
             # read pixel blocks for this plane
             chunks = []
-            for offset, length in blocks:
-                fh.seek(offset)
-                chunks.append(fh.read(length))
+            for file_index, offset, length in blocks:
+                if file_index == 0:
+                    chunks.append(self._read_at(offset, length))
+                else:
+                    assert self._file_cache is not None
+                    chunks.append(
+                        self._file_cache.read(
+                            self._companion_files[file_index - 1],
+                            offset,
+                            length,
+                        )
+                    )
             plane_bytes = b''.join(chunks)
 
-            plane_data = numpy.frombuffer(plane_bytes, dtype=self._frame.dtype)
+            plane_data: NDArray[Any] = numpy.frombuffer(
+                plane_bytes, dtype=self._frame.dtype
+            )
             y_size = sizes.get('Y', self._frame.height)
             expected = y_size * self._frame.width
             if len(plane_data) >= expected:
@@ -1446,9 +1984,9 @@ class OirFile(BinaryFile):
                     y_size, self._frame.width
                 )
                 idx.extend([slice(None), slice(None)])
-                data[tuple(idx)] = plane_data
+                out[tuple(idx)] = plane_data
 
-        return data
+        return out
 
     def asxarray(self, *, out: OutputType = None) -> DataArray:
         """Return image data as xarray DataArray.
@@ -1594,8 +2132,7 @@ class OirReference:
 
     Reference images are full-field overview images stored alongside
     certain acquisition modes like line scans.
-    They are 2D ``(Y, X)`` or 3D ``(C, Y, X)`` arrays of the same
-    :py:attr:`dtype` as the main image.
+    They are 2D ``(Y, X)`` or 3D ``(C, Y, X)`` arrays.
 
     ``OirReference`` objects are returned by :py:attr:`OirFile.reference`
     and should not be created directly. They hold a reference to the parent
@@ -1606,6 +2143,7 @@ class OirReference:
     _oir: OirFile
     _height: int
     _width: int
+    _dtype: numpy.dtype[Any]
     _pixel_map: dict[str, list[tuple[int, int]]]
     _line_roi: tuple[float, float, float, float] | None
 
@@ -1616,6 +2154,7 @@ class OirReference:
         width: int,
         pixel_map: dict[str, list[tuple[int, int]]],
         line_roi: tuple[float, float, float, float] | None,
+        dtype: DTypeLike | None = None,
         /,
     ) -> None:
         self._oir = oir
@@ -1623,11 +2162,14 @@ class OirReference:
         self._width = width
         self._pixel_map = pixel_map
         self._line_roi = line_roi
+        self._dtype = numpy.dtype(
+            dtype if dtype is not None else oir._frame.dtype
+        )
 
     @property
     def dtype(self) -> numpy.dtype[Any]:
         """NumPy data type of reference image."""
-        return self._oir._frame.dtype
+        return self._dtype
 
     @cached_property
     def sizes(self) -> dict[str, int]:
@@ -1783,28 +2325,28 @@ class OirReference:
             NumPy array containing reference image data.
 
         """
-        shape = self.shape
-        dtype = self.dtype
-        data = create_output(out, shape=shape, dtype=dtype, fillvalue=0)
-        fh = self._oir._fh
+        out = create_output(
+            out, shape=self.shape, dtype=self.dtype, fillvalue=0
+        )
         guids = self._get_ordered_guids()
         has_c = 'C' in self.sizes
         for ci, guid in enumerate(guids):
             blocks = self._pixel_map[guid]
             chunks = []
             for offset, length in blocks:
-                fh.seek(offset)
-                chunks.append(fh.read(length))
+                chunks.append(self._oir._read_at(offset, length))
             plane_bytes = b''.join(chunks)
-            plane = numpy.frombuffer(plane_bytes, dtype=dtype)
+            plane: NDArray[Any] = numpy.frombuffer(
+                plane_bytes, dtype=self.dtype
+            )
             expected = self._height * self._width
             if len(plane) >= expected:
                 plane = plane[:expected].reshape(self._height, self._width)
                 if has_c:
-                    data[ci] = plane
+                    out[ci] = plane
                 else:
-                    data[:] = plane
-        return data
+                    out[:] = plane
+        return out
 
     def asxarray(self, *, out: OutputType = None) -> DataArray:
         """Return reference image data as xarray DataArray.
@@ -2036,6 +2578,11 @@ def create_output(
     return out
 
 
+def logger() -> logging.Logger:
+    """Return module logger."""
+    return logging.getLogger('oirfile')
+
+
 def product(iterable: Iterable[int], /) -> int:
     """Return product of integers.
 
@@ -2121,12 +2668,18 @@ def main(argv: list[str] | None = None) -> int:
         print()
         try:
             if xarray is not None:
+                start = time.perf_counter()
                 xa = oir.asxarray()
+                duration = time.perf_counter() - start
                 data = xa.data
                 print(xa)
+                print(f'Duration: {duration:.6f} s')
             else:
+                start = time.perf_counter()
                 data = oir.asarray()
+                duration = time.perf_counter() - start
                 print(data)
+                print(f'Duration: {duration:.6f} s')
             print()
         except Exception as exc:
             print(oir.name, exc)
@@ -2136,12 +2689,17 @@ def main(argv: list[str] | None = None) -> int:
         if ref is not None:
             with contextlib.suppress(Exception):
                 if xarray is not None:
-                    xa = ref.asxarray()
-                    data = xa.data
-                    print(xa)
+                    start = time.perf_counter()
+                    ref_xa = ref.asxarray()
+                    duration = time.perf_counter() - start
+                    print(ref_xa)
+                    print(f'Duration: {duration:.6f} s')
                 else:
-                    data = ref.asarray()
-                    print(data)
+                    start = time.perf_counter()
+                    ref_array = ref.asarray()
+                    duration = time.perf_counter() - start
+                    print(ref_array)
+                    print(f'Duration: {duration:.6f} s')
                 print()
 
         if not plot or imshow is None or data.ndim < 2:
