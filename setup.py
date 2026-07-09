@@ -95,7 +95,7 @@ setup(
     project_urls={
         'Bug Tracker': 'https://github.com/cgohlke/oirfile/issues',
         'Source Code': 'https://github.com/cgohlke/oirfile',
-        # 'Documentation': 'https://',
+        'Documentation': 'https://www.cgohlke.com/docs/oirfile',
     },
     packages=['oirfile'],
     package_data={'oirfile': ['py.typed']},
@@ -113,5 +113,6 @@ setup(
         'Programming Language :: Python :: 3.12',
         'Programming Language :: Python :: 3.13',
         'Programming Language :: Python :: 3.14',
+        'Programming Language :: Python :: 3.15',
     ],
 )
