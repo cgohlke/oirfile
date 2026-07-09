@@ -10,7 +10,7 @@ produced by Olympus/Evident FluoView fluorescence microscopy software.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.4.25
+:Version: 2026.7.10
 :DOI: `10.5281/zenodo.18916509 <https://doi.org/10.5281/zenodo.18916509>`_
 
 Quickstart
@@ -32,14 +32,22 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.13, 3.14.4 64-bit
-- `NumPy <https://pypi.org/project/numpy>`_ 2.4.4
-- `Xarray <https://pypi.org/project/xarray>`_ 2026.4.0 (recommended)
-- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.10.9 (optional)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.4.11 (optional)
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.14, 3.14.7, 3.15.0b3 64-bit
+- `Numpy <https://pypi.org/project/numpy>`_ 2.5.1
+- `Xarray <https://pypi.org/project/xarray>`_ 2026.7.0 (recommended)
+- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.0 (optional)
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.6.1 (optional)
 
 Revisions
 ---------
+
+2026.7.10
+
+- Fix reading reference images.
+- Fix main image display when file also contains reference image.
+- Add option to memory-map OIR files.
+- Support multifile OIR (#4).
+- Support Python 3.15.
 
 2026.4.25
 
@@ -91,6 +99,10 @@ Image data is organized as up to six dimensions: T (timelapse),
 L (lambda/spectral), Z (z-stack), C/S (channel or RGB sample), Y, and X.
 Each plane is stored as one or more PIXEL blocks identified by a structured
 UID encoding the plane's dimensional indices and channel GUID.
+Large acquisitions may be split across a main OIR file and one or more
+companion files named ``<basename>_00001``, ``_00002``, etc. (no extension).
+Companion files use the same binary format. The main file holds all metadata
+while companions contain additional pixel blocks.
 POIR files are ZIP archives containing one or more OIR files.
 
 This library is not feature-complete. Writing OIR files, compressed pixel
