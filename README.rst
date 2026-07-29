@@ -10,7 +10,7 @@ produced by Olympus/Evident FluoView fluorescence microscopy software.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.7.10
+:Version: 2026.7.28
 :DOI: `10.5281/zenodo.18916509 <https://doi.org/10.5281/zenodo.18916509>`_
 
 Quickstart
@@ -32,14 +32,19 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.14, 3.14.7, 3.15.0b3 64-bit
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.14, 3.14.7, 3.15.0b4 64-bit
 - `Numpy <https://pypi.org/project/numpy>`_ 2.5.1
 - `Xarray <https://pypi.org/project/xarray>`_ 2026.7.0 (recommended)
-- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.0 (optional)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.6.1 (optional)
+- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.1 (optional)
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.7.14 (optional)
 
 Revisions
 ---------
+
+2026.7.28
+
+- Fix spatial and time coordinates.
+- Add OirFile.timestamps, scanner, and is_linescan properties.
 
 2026.7.10
 
@@ -131,8 +136,8 @@ Read an image and metadata from an OIR file:
     Coordinates:
       * Z        (Z) float64 80B 6.115e+03 6.15e+03... 6.43e+03
       * C        (C) <U3 48B 'CH1' 'CH2' 'CH3' 'CH4'
-      * Y        (Y) float64 5kB 0.0 0.003884... 2.482
-      * X        (X) float64 5kB 0.0 0.003884... 2.482
+      * Y        (Y) float64 5kB 0.0 2.486... 1.589e+03
+      * X        (X) float64 5kB 0.0 2.486... 1.589e+03
     Attributes...
         bitspersample:        12
         colortype:            GrayScale
