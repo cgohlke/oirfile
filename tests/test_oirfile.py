@@ -29,7 +29,7 @@
 
 """Unittests for the oirfile package.
 
-:Version: 2026.7.10
+:Version: 2026.7.28
 
 """
 
@@ -56,6 +56,7 @@ from oirfile import (
     OirFile,
     OirFileError,
     OirReference,
+    OirScanner,
     PoirFile,
     __version__,
     imread,
@@ -237,6 +238,28 @@ class TestBinaryFile:
             assert fh._mm is None
             assert bytes(fh._read_at(0, 4)) == b'\x00\x01\x02\x03'
 
+    def test_memmap_mmap_object(self):
+        """Test BinaryFile accepts an existing mmap.mmap as file handle."""
+        import mmap as mmap_module
+
+        with open(self.filename, 'rb') as f:
+            mm = mmap_module.mmap(
+                f.fileno(), 0, access=mmap_module.ACCESS_READ
+            )
+        arr = None
+        try:
+            with BinaryFile(mm, memmap=True) as fh:
+                assert fh._mm is mm
+                assert fh._mv is not None
+                assert fh.memmapped
+                assert fh.filesize == 256
+                assert bytes(fh._read_at(0, 4)) == b'\x00\x01\x02\x03'
+                arr = fh._read_array(10, 3, numpy.uint8)
+                assert numpy.array_equal(arr, [10, 11, 12])
+        finally:
+            del arr  # release mmap-backed array before closing mmap
+            mm.close()
+
     @pytest.mark.parametrize('memmap', [False, True])
     def test_read_at(self, memmap):
         """Test _read_at returns bytes or memoryview at offset."""
@@ -246,6 +269,26 @@ class TestBinaryFile:
             assert bytes(data) == b'\x00\x01\x02\x03'
             data = fh._read_at(10, 3)
             assert bytes(data) == b'\x0a\x0b\x0c'
+
+    @pytest.mark.parametrize('memmap', [False, True])
+    def test_read_into(self, memmap):
+        """Test _read_into reads bytes at offset into existing uint8 buffer."""
+        with BinaryFile(self.filename, memmap=memmap) as fh:
+            buf = numpy.empty(4, numpy.uint8)
+            n = fh._read_into(0, buf)
+            assert n == 4
+            assert numpy.array_equal(buf, [0, 1, 2, 3])
+
+            buf = numpy.empty(3, numpy.uint8)
+            n = fh._read_into(10, buf)
+            assert n == 3
+            assert numpy.array_equal(buf, [10, 11, 12])
+
+            # read past end of file returns only available bytes
+            buf = numpy.empty(8, numpy.uint8)
+            n = fh._read_into(252, buf)
+            assert n == 4
+            assert numpy.array_equal(buf[:4], [252, 253, 254, 255])
 
     @pytest.mark.parametrize('memmap', [False, True])
     def test_read_array(self, memmap):
@@ -383,15 +426,15 @@ class TestBinaryFile:
         import threading
 
         with BinaryFile(self.filename) as fh:
-            assert isinstance(fh._lock, contextlib.nullcontext)
+            assert isinstance(fh.lock, contextlib.nullcontext)
             fh.set_lock(True)
-            assert isinstance(fh._lock, type(threading.RLock()))
+            assert isinstance(fh.lock, type(threading.RLock()))
             fh.set_lock(False)
-            assert isinstance(fh._lock, contextlib.nullcontext)
+            assert isinstance(fh.lock, contextlib.nullcontext)
         with BinaryFile(self.filename, memmap=True) as fh:
-            lock_before = fh._lock
+            lock_before = fh.lock
             fh.set_lock(True)
-            assert fh._lock is lock_before
+            assert fh.lock is lock_before
 
     def test_repr(self):
         """Test __repr__ includes class name and file name."""
@@ -527,6 +570,9 @@ def test_oir(memmap):
         assert oir.nbytes == 41943040
         assert oir.size == 20971520
 
+        # line-scan kymograph
+        assert not oir.is_linescan
+
         # datetime
         assert oir.datetime == '2024-12-02T09:52:10.944+08:00'
 
@@ -573,7 +619,22 @@ def test_oir(memmap):
         assert len(coords['Y']) == 512
         assert len(coords['X']) == 512
         assert coords['T'][0] == pytest.approx(0.0, abs=1.0)
+        assert coords['T'][-1] == pytest.approx(120.0, rel=0.01)
         assert coords['Z'][0] == pytest.approx(4876.4, rel=0.01)
+        assert coords['Z'][-1] == pytest.approx(4903.91, rel=0.01)
+        assert coords['Y'][-1] == pytest.approx(1270.31, rel=0.01)
+        assert coords['X'][-1] == pytest.approx(1270.31, rel=0.01)
+
+        # timestamps
+        assert oir.timestamps is not None
+        assert len(oir.timestamps) == 40  # T=5 * Z=8
+        assert oir.timestamps[1] == pytest.approx(2.249024, abs=1.0)
+
+        # scanner
+        scanner = oir.scanner
+        assert isinstance(scanner, OirScanner)
+        assert scanner.type == 'Galvano'
+        assert scanner.pixel_speed == pytest.approx(0.002)
 
         # asarray
         data = oir.asarray()
@@ -612,10 +673,10 @@ def test_oir(memmap):
 
         # coord_scales
         coord_scales = oir.coord_scales
-        assert coord_scales['T'] == pytest.approx(2249.024, rel=0.01)
-        assert coord_scales['Z'] == pytest.approx(3.93, rel=0.01)
-        assert 'Y' in coord_scales
-        assert 'X' in coord_scales
+        assert coord_scales['T'] == pytest.approx(30.0, rel=0.01)
+        assert coord_scales['Z'] == pytest.approx(3.930, rel=0.001)
+        assert coord_scales['Y'] == pytest.approx(2.486, rel=0.001)
+        assert coord_scales['X'] == pytest.approx(2.486, rel=0.001)
 
         # thumbnail
         thumb = oir.thumbnail
@@ -831,8 +892,13 @@ def test_oir_issues3_reference():
         assert data.dtype == ref.dtype
         # coord_scales / coord_offsets
         assert oir.coord_offsets['T'] == pytest.approx(0.0)
-        assert oir.coord_scales['T'] == pytest.approx(1086.534)
+        assert oir.coord_scales['T'] == pytest.approx(1.086534)
         assert oir.coord_units['T'] == 'second'
+
+        timestamps = oir.timestamps
+        assert timestamps is not None
+        assert len(timestamps) == 2
+        assert timestamps[1] == pytest.approx(1.086534)
 
 
 def test_oir_issues3_line_scan():
@@ -840,8 +906,20 @@ def test_oir_issues3_line_scan():
     fname = DATA / 'issues3' / '20251030_A106_0002.oir'
 
     with OirFile(fname) as oir:
-        assert oir.sizes == {'Y': 30000, 'X': 24}
+        # line-scan kymograph
+        assert oir.is_linescan
+
+        assert oir.sizes == {'T': 30000, 'X': 24}
         assert oir.bitspersample == 12
+
+        coords = oir.coords
+        assert coords['T'][0] == pytest.approx(0.0)
+        assert coords['T'][1] == pytest.approx(0.001142)
+        assert oir.coord_units['T'] == 'second'
+        assert coords['X'][0] == pytest.approx(0.0)
+        assert coords['X'][1] == pytest.approx(0.273931)
+        assert oir.coord_units['X'] == 'micrometer'
+
         # reference with line_roi
         ref = oir.reference
         assert ref is not None
@@ -853,6 +931,23 @@ def test_oir_issues3_line_scan():
         data = ref.asarray()
         assert data.shape == ref.shape
         assert data.dtype == ref.dtype
+        coords = ref.coords
+        assert coords['X'][0] == pytest.approx(0.0)
+        assert coords['X'][1] == pytest.approx(0.274, rel=0.01)
+        assert ref.coord_units['X'] == 'micrometer'
+        assert coords['Y'][0] == pytest.approx(0.0)
+        assert coords['Y'][1] == pytest.approx(0.274, rel=0.01)
+        assert ref.coord_units['Y'] == 'micrometer'
+
+        timestamps = oir.timestamps
+        assert timestamps is not None
+        assert len(timestamps) == 59
+        assert timestamps.sum() == 0.0
+
+        scanner = oir.scanner
+        assert scanner is not None
+        assert scanner.type == 'Galvano'
+        assert scanner.series_interval == pytest.approx(1.142)
 
 
 @pytest.mark.parametrize(
@@ -934,6 +1029,8 @@ def test_oir_lambda():
         assert list(coords.keys()) == ['L', 'Y', 'X']
         assert len(coords['L']) == 22
         assert coords['L'][0] == pytest.approx(420.0)
+        assert coords['L'][-1] == pytest.approx(630.0)
+        assert oir.coord_units['L'] == 'nanometer'
         data = oir.asarray()
         assert data.shape == (22, 512, 512)
 
@@ -1003,17 +1100,16 @@ def test_oir_line_scan():
     fname = DATA / 'arvink1' / 'Fiber_000.oir'
 
     with OirFile(fname) as oir:
-        assert oir.sizes == {'Y': 20000, 'X': 74}
+        assert oir.is_linescan
+        assert oir.sizes == {'T': 20000, 'X': 74}
         assert oir.shape == (20000, 74)
-        assert oir.dims == ('Y', 'X')
+        assert oir.dims == ('T', 'X')
         assert oir.dtype == numpy.dtype('<u2')
         coords = oir.coords
-        assert list(coords.keys()) == ['Y', 'X']
-        assert len(coords['Y']) == 20000
-        assert coords['Y'][0] == pytest.approx(0.0)
-        assert coords['Y'][1] == pytest.approx(
-            0.025895023725093 / 2048, rel=0.01
-        )
+        assert list(coords.keys()) == ['T', 'X']
+        assert len(coords['T']) == 20000
+        assert coords['T'][0] == pytest.approx(0.0)
+        assert coords['T'][1] == pytest.approx(0.0014, rel=0.01)
         assert len(coords['X']) == 74
         data = oir.asarray()
         assert data.shape == (20000, 74)
