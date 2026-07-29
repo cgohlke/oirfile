@@ -95,7 +95,7 @@ setup(
     project_urls={
         'Bug Tracker': 'https://github.com/cgohlke/oirfile/issues',
         'Source Code': 'https://github.com/cgohlke/oirfile',
-        'Documentation': 'https://www.cgohlke.com/docs/oirfile',
+        'Documentation': 'https://www.cgohlke.com/docs/oirfile/',
     },
     packages=['oirfile'],
     package_data={'oirfile': ['py.typed']},
