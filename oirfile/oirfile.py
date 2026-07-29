@@ -37,7 +37,7 @@ produced by Olympus/Evident FluoView fluorescence microscopy software.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.7.10
+:Version: 2026.7.28
 :DOI: `10.5281/zenodo.18916509 <https://doi.org/10.5281/zenodo.18916509>`_
 
 Quickstart
@@ -59,14 +59,19 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.14, 3.14.7, 3.15.0b3 64-bit
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.14, 3.14.7, 3.15.0b4 64-bit
 - `Numpy <https://pypi.org/project/numpy>`_ 2.5.1
 - `Xarray <https://pypi.org/project/xarray>`_ 2026.7.0 (recommended)
-- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.0 (optional)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.6.1 (optional)
+- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.1 (optional)
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.7.14 (optional)
 
 Revisions
 ---------
+
+2026.7.28
+
+- Fix spatial and time coordinates.
+- Add OirFile.timestamps, scanner, and is_linescan properties.
 
 2026.7.10
 
@@ -156,8 +161,8 @@ array([[[[...]]]],
 Coordinates:
   * Z        (Z) float64 80B 6.115e+03 6.15e+03... 6.43e+03
   * C        (C) <U3 48B 'CH1' 'CH2' 'CH3' 'CH4'
-  * Y        (Y) float64 5kB 0.0 0.003884... 2.482
-  * X        (X) float64 5kB 0.0 0.003884... 2.482
+  * Y        (Y) float64 5kB 0.0 2.486... 1.589e+03
+  * X        (X) float64 5kB 0.0 2.486... 1.589e+03
 Attributes...
     bitspersample:        12
     colortype:            GrayScale
@@ -173,7 +178,7 @@ View the image and metadata in an OIR file from the console::
 
 from __future__ import annotations
 
-__version__ = '2026.7.10'
+__version__ = '2026.7.28'
 
 __all__ = [
     'FILE_EXTENSIONS',
@@ -182,6 +187,7 @@ __all__ = [
     'OirFile',
     'OirFileError',
     'OirReference',
+    'OirScanner',
     'PoirFile',
     '__version__',
     'imread',
@@ -367,6 +373,7 @@ class BinaryFile:
     _name: str  # name of file or handle
     _close: bool  # file needs to be closed
     _closed: bool  # file is closed
+    _memmap: bool  # open companion files using memmap
     _lock: contextlib.AbstractContextManager[Any]
     _ext: ClassVar[set[str]] = set()  # valid extensions, empty for any
 
@@ -385,6 +392,7 @@ class BinaryFile:
         self._name = 'Unnamed'
         self._close = False
         self._closed = False
+        self._memmap = bool(memmap)
         self._lock = contextlib.nullcontext()
 
         if isinstance(file, (str, os.PathLike)):
@@ -556,6 +564,34 @@ class BinaryFile:
             fh.seek(offset)
             return fh.read(size)
 
+    def _read_into(self, offset: int, buffer: NDArray[numpy.uint8], /) -> int:
+        """Read bytes from file at given offset into existing buffer.
+
+        Parameters:
+            offset: Byte offset from start of file.
+            buffer: Flat, writable uint8 numpy array to read into.
+
+        Returns:
+            Number of bytes read.
+
+        """
+        nbytes = len(buffer)
+        mv = self._mv
+        if mv is not None:
+            n = min(nbytes, max(0, len(mv) - offset))
+            buffer[:n] = numpy.frombuffer(mv[offset : offset + n], numpy.uint8)
+            return n
+
+        fh = self._fh
+        with self._lock:
+            fh.seek(offset)
+            try:
+                return fh.readinto(buffer)  # type: ignore[attr-defined, no-any-return]
+            except (AttributeError, OSError):
+                data = fh.read(nbytes)
+                buffer[:] = numpy.frombuffer(data, numpy.uint8)
+                return len(data)
+
     def _read_array(
         self,
         offset: int,
@@ -585,7 +621,7 @@ class BinaryFile:
             writable:
                 By default, return read-only array from memory-mapped file.
                 Prevents accidental modification of underlying writable file.
-                Has no effect for non-memory-mapped files (always writeable).
+                Has no effect for non-memory-mapped files (always writable).
             truncate:
                 Allow partial reads of array.
                 If None, log error on partial read.
@@ -1494,6 +1530,21 @@ class OirFile(BinaryFile):
             )
             sizes['Y'] = max(sizes['Y'], max_actual_height)
 
+        if (
+            'Y' in sizes
+            and 'T' not in sizes
+            and 'TIMELAPSE' in self._axis_info
+            and (
+                int(self._axis_info['TIMELAPSE'].get('maxSize', -1))
+                == sizes['Y']
+            )
+        ):
+            # line-scan kymograph: Y is slow-scan time axis, not spatial
+            return {
+                'T': sizes['Y'],
+                **{ax: sz for ax, sz in sizes.items() if ax != 'Y'},
+            }
+
         return sizes
 
     @property
@@ -1533,26 +1584,106 @@ class OirFile(BinaryFile):
         return tuple(self._channels)
 
     @cached_property
+    def timestamps(self) -> NDArray[Any] | None:
+        """Return timestamps of TZ frames in seconds."""
+        timestamps = self._frame_positions.get('TIMELAPSE')
+        if timestamps is None:
+            return None
+        ts = numpy.asarray(timestamps)
+        ts /= 1000.0
+        return ts
+
+    @cached_property
+    def is_linescan(self) -> bool:
+        """Image is line-scan kymograph."""
+        sizes = self.sizes
+        return (
+            'T' in sizes
+            and 'Y' not in sizes
+            and 'TIMELAPSE' in self._axis_info
+            and (
+                int(self._axis_info['TIMELAPSE'].get('maxSize', -1))
+                == sizes['T']
+            )
+        )
+
+    @cached_property
+    def scanner(self) -> OirScanner | None:
+        """Scanner properties."""
+        xmls = self._xml_metadata.get(METADATA.LSMIMAGE)
+        xml = xmls[0] if xmls else None
+        if xml is None:
+            return None
+
+        ns = {
+            'lsmimage': 'http://www.olympus.co.jp/hpf/model/lsmimage',
+            'commonparam': 'http://www.olympus.co.jp/hpf/model/commonparam',
+        }
+
+        root = ElementTree.fromstring(xml)
+        for elem in root.findall('.//lsmimage:scannerType', namespaces=ns):
+            if elem.text is not None:
+                scanner_type = elem.text.strip()
+                break
+        else:
+            return None
+
+        scanner = None
+        for settings in root.findall(
+            './/lsmimage:scannerSettings', namespaces=ns
+        ):
+            if settings.get('type') == scanner_type:
+                scanner = settings
+                break
+        else:
+            return None
+
+        def _get(path: str, default: Any) -> Any:
+            for elem in scanner.findall(
+                './/commonparam:' + path, namespaces=ns
+            ):
+                if elem.text is not None:
+                    return elem.text.strip()
+            return default
+
+        return OirScanner(
+            type=scanner_type,
+            width=int(_get('width', 0)),
+            height=int(_get('height', 0)),
+            speed=float(_get('speed', 0.0)),
+            roundtrip=_get('roundtrip', 'false').lower() == 'true',
+            pixel_speed=float(_get('pixelSpeed', 0.0)),
+            line_speed=float(_get('lineSpeed', 0.0)),
+            frame_speed=float(_get('frameSpeed', 0.0)),
+            series_interval=float(_get('seriesInterval', 0.0)),
+            focus=int(_get('focus', 0)),
+        )
+
+    @cached_property
     def coords(self) -> dict[str, NDArray[Any]]:
         """Mapping of dimension names to physical coordinate arrays."""
-        result: dict[str, NDArray[Any]] = {}
+        coords: dict[str, NDArray[Any]] = {}
         sizes = self.sizes
 
-        if 'T' in sizes:
+        if self.is_linescan:
+            scanner = self.scanner
+            if scanner is not None and scanner.series_interval > 0.0:
+                coords['T'] = numpy.linspace(
+                    0.0,
+                    (sizes['T'] - 1) * scanner.series_interval / 1000.0,
+                    sizes['T'],
+                )
+        elif 'T' in sizes:
+            nframes = sizes.get('L', 1) * sizes.get('Z', 1)
             positions = self._frame_positions.get('TIMELAPSE')
-            if positions and len(set(positions)) >= sizes['T']:
-                # Each FrameProperties block records a position once per
-                # channel, so multi-channel files repeat the same timestamp
-                # for every channel at that timepoint. Deduplicate before
-                # sorting to keep one coordinate per timepoint.
-                t_coords = sorted(set(positions))
-                result['T'] = numpy.array(t_coords[: sizes['T']])
+            if positions and len(positions) == nframes * sizes['T']:
+                coords['T'] = numpy.array(positions)[::nframes] / 1000.0
             else:
                 info = self._axis_info.get('TIMELAPSE', {})
                 start = info.get('start', 0.0)
                 step = info.get('step', 1.0)
-                if start != 0.0 or step != 1.0:
-                    result['T'] = numpy.linspace(
+                if (start != 0.0 or step != 1.0) and step > 0.0:
+                    coords['T'] = numpy.linspace(
                         start, start + (sizes['T'] - 1) * step, sizes['T']
                     )
 
@@ -1560,13 +1691,13 @@ class OirFile(BinaryFile):
             positions = self._frame_positions.get('LAMBDA')
             if positions and len(set(positions)) >= sizes['L']:
                 l_coords = sorted(set(positions))
-                result['L'] = numpy.array(l_coords[: sizes['L']])
+                coords['L'] = numpy.array(l_coords[: sizes['L']])
             else:
                 info = self._axis_info.get('LAMBDA', {})
                 start = info.get('start', 0.0)
                 step = info.get('step', 1.0)
                 if start != 0.0 or step != 1.0:
-                    result['L'] = numpy.linspace(
+                    coords['L'] = numpy.linspace(
                         start, start + (sizes['L'] - 1) * step, sizes['L']
                     )
 
@@ -1576,13 +1707,13 @@ class OirFile(BinaryFile):
                 # Same deduplication as T: each Z position is recorded once
                 # per channel, so collapse repeats before sorting.
                 z_coords = sorted(set(positions))
-                result['Z'] = numpy.array(z_coords[: sizes['Z']])
+                coords['Z'] = numpy.array(z_coords[: sizes['Z']])
             else:
                 info = self._axis_info.get('ZSTACK', {})
                 start = info.get('start', 0.0)
                 step = info.get('step', 1.0)
                 if start != 0.0 or step != 1.0:
-                    result['Z'] = numpy.linspace(
+                    coords['Z'] = numpy.linspace(
                         start, start + (sizes['Z'] - 1) * step, sizes['Z']
                     )
 
@@ -1593,25 +1724,19 @@ class OirFile(BinaryFile):
             for guid in channel_guids:
                 ch = next((c for c in self._channels if c.id == guid), None)
                 names.append(ch.name if ch else guid)
-            result[chan_label] = numpy.array(names)
+            coords[chan_label] = numpy.array(names)
 
-        if (
-            'Y' in sizes
-            and self._pixel_length_y > 0
-            and self._frame.height > 0
-        ):
-            step = self._pixel_length_y / self._frame.height
-            result['Y'] = numpy.linspace(
-                0.0, (sizes['Y'] - 1) * step, sizes['Y']
+        if 'Y' in sizes and self._pixel_length_y > 0:
+            coords['Y'] = numpy.linspace(
+                0.0, (sizes['Y'] - 1) * self._pixel_length_y, sizes['Y']
             )
 
         if 'X' in sizes and self._pixel_length_x > 0:
-            step = self._pixel_length_x / sizes['X']
-            result['X'] = numpy.linspace(
-                0.0, (sizes['X'] - 1) * step, sizes['X']
+            coords['X'] = numpy.linspace(
+                0.0, (sizes['X'] - 1) * self._pixel_length_x, sizes['X']
             )
 
-        return result
+        return coords
 
     @cached_property
     def coord_units(self) -> dict[str, str]:
@@ -1643,40 +1768,43 @@ class OirFile(BinaryFile):
         first pixel. Only axes with numeric coordinates are included.
 
         """
-        result: dict[str, float] = {}
+        offsets: dict[str, float] = {}
         sizes = self.sizes
-        if 'T' in sizes:
+        if self.is_linescan:
+            offsets['T'] = 0.0
+        elif 'T' in sizes:
+            nframes = sizes.get('L', 1) * sizes.get('Z', 1)
             positions = self._frame_positions.get('TIMELAPSE')
-            if positions:
-                result['T'] = float(min(set(positions)))
+            if positions and len(positions) == nframes * sizes['T']:
+                offsets['T'] = float(positions[0]) / 1000.0
             else:
                 info = self._axis_info.get('TIMELAPSE', {})
                 start = info.get('start', 0.0)
                 if start != 0.0:
-                    result['T'] = start
+                    offsets['T'] = start
         if 'L' in sizes:
             positions = self._frame_positions.get('LAMBDA')
             if positions:
-                result['L'] = float(min(set(positions)))
+                offsets['L'] = float(min(set(positions)))
             else:
                 info = self._axis_info.get('LAMBDA', {})
                 start = info.get('start', 0.0)
                 if start != 0.0:
-                    result['L'] = start
+                    offsets['L'] = start
         if 'Z' in sizes:
             positions = self._frame_positions.get('ZSTACK')
             if positions:
-                result['Z'] = float(min(set(positions)))
+                offsets['Z'] = float(min(set(positions)))
             else:
                 info = self._axis_info.get('ZSTACK', {})
                 start = info.get('start', 0.0)
                 if start != 0.0:
-                    result['Z'] = start
+                    offsets['Z'] = start
         if 'Y' in sizes and self._pixel_length_y > 0:
-            result['Y'] = 0.0
+            offsets['Y'] = 0.0
         if 'X' in sizes and self._pixel_length_x > 0:
-            result['X'] = 0.0
-        return result
+            offsets['X'] = 0.0
+        return offsets
 
     @cached_property
     def coord_scales(self) -> dict[str, float]:
@@ -1687,51 +1815,49 @@ class OirFile(BinaryFile):
         coordinates are included.
 
         """
-        result: dict[str, float] = {}
+        scales: dict[str, float] = {}
         sizes = self.sizes
-        if 'T' in sizes and sizes['T'] > 1:
+        if self.is_linescan:
+            scanner = self.scanner
+            if scanner is not None and scanner.series_interval > 0.0:
+                scales['T'] = scanner.series_interval / 1000.0
+        elif 'T' in sizes and sizes['T'] > 1:
+            nframes = sizes.get('L', 1) * sizes.get('Z', 1)
             positions = self._frame_positions.get('TIMELAPSE')
-            if positions:
-                t_sorted = sorted(set(positions))
-                if len(t_sorted) > 1:
-                    result['T'] = t_sorted[1] - t_sorted[0]
+            if positions and len(positions) == nframes * sizes['T']:
+                scales['T'] = float(positions[nframes]) / 1000.0
             else:
                 info = self._axis_info.get('TIMELAPSE', {})
                 step = info.get('step', 1.0)
-                if step != 1.0:
-                    result['T'] = step
+                if step != 1.0 and step > 0.0:
+                    scales['T'] = step
         if 'L' in sizes and sizes['L'] > 1:
             positions = self._frame_positions.get('LAMBDA')
             if positions:
                 l_sorted = sorted(set(positions))
                 if len(l_sorted) > 1:
-                    result['L'] = l_sorted[1] - l_sorted[0]
+                    scales['L'] = l_sorted[1] - l_sorted[0]
             else:
                 info = self._axis_info.get('LAMBDA', {})
                 step = info.get('step', 1.0)
                 if step != 1.0:
-                    result['L'] = step
+                    scales['L'] = step
         if 'Z' in sizes and sizes['Z'] > 1:
             positions = self._frame_positions.get('ZSTACK')
             if positions:
                 z_sorted = sorted(set(positions))
                 if len(z_sorted) > 1:
-                    result['Z'] = z_sorted[1] - z_sorted[0]
+                    scales['Z'] = z_sorted[1] - z_sorted[0]
             else:
                 info = self._axis_info.get('ZSTACK', {})
                 step = info.get('step', 1.0)
                 if step != 1.0:
-                    result['Z'] = step
-        if (
-            'Y' in sizes
-            and sizes['Y'] > 1
-            and self._pixel_length_y > 0
-            and self._frame.height > 0
-        ):
-            result['Y'] = self._pixel_length_y / self._frame.height
-        if 'X' in sizes and sizes['X'] > 1 and self._pixel_length_x > 0:
-            result['X'] = self._pixel_length_x / sizes['X']
-        return result
+                    scales['Z'] = step
+        if 'Y' in sizes and self._pixel_length_y > 0:
+            scales['Y'] = self._pixel_length_y
+        if 'X' in sizes and self._pixel_length_x > 0:
+            scales['X'] = self._pixel_length_x
+        return scales
 
     @cached_property
     def reference(self) -> OirReference | None:
@@ -1829,25 +1955,25 @@ class OirFile(BinaryFile):
     @cached_property
     def attrs(self) -> dict[str, Any]:
         """Image metadata as dict."""
-        result: dict[str, Any] = {
+        attrs: dict[str, Any] = {
             'filepath': self._path,
             'bitspersample': self.bitspersample,
             'colortype': self.colortype,
         }
         if self.datetime is not None:
-            result['datetime'] = self.datetime
+            attrs['datetime'] = self.datetime
         for key in ('coord_offsets', 'coord_scales', 'coord_units'):
-            if key not in result:
+            if key not in attrs:
                 value = getattr(self, key)
                 if value:
-                    result[key] = dict(value)
+                    attrs[key] = dict(value)
         if self._channels:
-            result['channel_wavelengths'] = {
+            attrs['channel_wavelengths'] = {
                 ch.name: (ch.start_wavelength, ch.end_wavelength)
                 for ch in self._channels
             }
 
-        return result
+        return attrs
 
     @cached_property
     def xml_metadata(self) -> types.MappingProxyType[METADATA, list[str]]:
@@ -1919,25 +2045,25 @@ class OirFile(BinaryFile):
 
         # determine dimension indices
         dim_names = tuple(sizes.keys())
-        has_t = 'T' in dim_names
+        has_t = ('T' in dim_names) and not self.is_linescan
         has_l = 'L' in dim_names
         has_z = 'Z' in dim_names
         has_c = 'C' in dim_names or 'S' in dim_names
 
         # get sorted unique values for each dimension
         t_vals_set: set[int] = set()
-        la_vals_set: set[int] = set()
+        l_vals_set: set[int] = set()
         z_vals_set: set[int] = set()
         for t, la, z, _ in self._pixel_map:
             t_vals_set.add(t)
-            la_vals_set.add(la)
+            l_vals_set.add(la)
             z_vals_set.add(z)
         t_vals = sorted(t_vals_set)
-        la_vals = sorted(la_vals_set)
+        l_vals = sorted(l_vals_set)
         z_vals = sorted(z_vals_set)
 
         t_map = {v: i for i, v in enumerate(t_vals)}
-        la_map = {v: i for i, v in enumerate(la_vals)}
+        l_map = {v: i for i, v in enumerate(l_vals)}
         z_map = {v: i for i, v in enumerate(z_vals)}
         c_map = {v: i for i, v in enumerate(channel_guids)}
 
@@ -1952,7 +2078,7 @@ class OirFile(BinaryFile):
             if has_t:
                 idx.append(t_map[t_idx])
             if has_l:
-                idx.append(la_map[l_idx])
+                idx.append(l_map[l_idx])
             if has_z:
                 idx.append(z_map[z_idx])
             if has_c:
@@ -1977,7 +2103,9 @@ class OirFile(BinaryFile):
             plane_data: NDArray[Any] = numpy.frombuffer(
                 plane_bytes, dtype=self._frame.dtype
             )
-            y_size = sizes.get('Y', self._frame.height)
+            y_size = sizes.get(
+                'T' if self.is_linescan else 'Y', self._frame.height
+            )
             expected = y_size * self._frame.width
             if len(plane_data) >= expected:
                 plane_data = plane_data[:expected].reshape(
@@ -2147,7 +2275,7 @@ class OirReference:
     _pixel_map: dict[str, list[tuple[int, int]]]
     _line_roi: tuple[float, float, float, float] | None
 
-    def __init__(
+    def __init__(  # noqa: PLR0917
         self,
         oir: OirFile,
         height: int,
@@ -2217,20 +2345,20 @@ class OirReference:
     @cached_property
     def attrs(self) -> dict[str, Any]:
         """Selected metadata as dict."""
-        result: dict[str, Any] = {}
+        attrs: dict[str, Any] = {}
         for key in ('coord_offsets', 'coord_scales', 'coord_units'):
-            if key not in result:
+            if key not in attrs:
                 value = getattr(self, key)
                 if value:
-                    result[key] = dict(value)
+                    attrs[key] = dict(value)
         if self._line_roi is not None:
-            result['line_roi'] = self._line_roi
-        return result
+            attrs['line_roi'] = self._line_roi
+        return attrs
 
     @cached_property
     def coords(self) -> dict[str, NDArray[Any]]:
         """Mapping of dimension names to physical coordinate arrays."""
-        result: dict[str, NDArray[Any]] = {}
+        coords: dict[str, NDArray[Any]] = {}
         if 'C' in self.sizes:
             guids = self._get_ordered_guids()
             names = []
@@ -2239,20 +2367,18 @@ class OirReference:
                     (c for c in self._oir._channels if c.id == guid), None
                 )
                 names.append(ch.name if ch else guid)
-            result['C'] = numpy.array(names)
-        plx = self._oir._pixel_length_x
-        ply = self._oir._pixel_length_y
-        if ply > 0 and self._height > 0:
-            step = ply / self._height
-            result['Y'] = numpy.linspace(
-                0.0, (self._height - 1) * step, self._height
+            coords['C'] = numpy.array(names)
+        if self._oir._pixel_length_y > 0 and self._height > 0:
+            coords['Y'] = numpy.linspace(
+                0.0,
+                (self._height - 1) * self._oir._pixel_length_y,
+                self._height,
             )
-        if plx > 0 and self._width > 0:
-            step = plx / self._width
-            result['X'] = numpy.linspace(
-                0.0, (self._width - 1) * step, self._width
+        if self._oir._pixel_length_x > 0 and self._width > 0:
+            coords['X'] = numpy.linspace(
+                0.0, (self._width - 1) * self._oir._pixel_length_x, self._width
             )
-        return result
+        return coords
 
     @cached_property
     def coord_units(self) -> dict[str, str]:
@@ -2277,12 +2403,12 @@ class OirReference:
         first pixel. Only axes with numeric coordinates are included.
 
         """
-        result: dict[str, float] = {}
+        offsets: dict[str, float] = {}
         if self._oir._pixel_length_y > 0:
-            result['Y'] = 0.0
+            offsets['Y'] = 0.0
         if self._oir._pixel_length_x > 0:
-            result['X'] = 0.0
-        return result
+            offsets['X'] = 0.0
+        return offsets
 
     @cached_property
     def coord_scales(self) -> dict[str, float]:
@@ -2293,14 +2419,12 @@ class OirReference:
         coordinates are included.
 
         """
-        result: dict[str, float] = {}
-        ply = self._oir._pixel_length_y
-        plx = self._oir._pixel_length_x
-        if ply > 0 and self._height > 1:
-            result['Y'] = ply / self._height
-        if plx > 0 and self._width > 1:
-            result['X'] = plx / self._width
-        return result
+        scales: dict[str, float] = {}
+        if self._oir._pixel_length_y > 0 and self._height > 1:
+            scales['Y'] = self._oir._pixel_length_y
+        if self._oir._pixel_length_x > 0 and self._width > 1:
+            scales['X'] = self._oir._pixel_length_x
+        return scales
 
     def _get_ordered_guids(self) -> list[str]:
         """Return channel GUIDs in order."""
@@ -2404,6 +2528,41 @@ class OirFrameProperties:
 
     dtype: numpy.dtype[Any]
     """NumPy data type of image samples."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class OirScanner:
+    """Scanner properties extracted from scannerSettings XML block."""
+
+    type: str
+    """Scanner type, for example 'Galvano' or 'Resonant'."""
+
+    width: int
+    """Scan width in pixels."""
+
+    height: int
+    """Scan height in pixels."""
+
+    speed: float
+    """Scan speed."""
+
+    roundtrip: bool
+    """Scanner roundtrip."""
+
+    pixel_speed: float
+    """Pixels per millisecond."""
+
+    line_speed: float
+    """Lines per millisecond."""
+
+    frame_speed: float
+    """Frames per millisecond."""
+
+    series_interval: float
+    """Series interval in millisecond."""
+
+    focus: int
+    """Scanner focus."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
