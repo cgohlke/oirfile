@@ -29,7 +29,7 @@
 
 """Unittests for the oirfile package.
 
-:Version: 2026.7.28
+:Version: 2026.9.6
 
 """
 
@@ -990,6 +990,31 @@ def test_oir_camera_rgb():
         assert data.shape == (3, 1741, 1741)
         assert data.dtype == numpy.dtype('uint8')
         assert repr(oir)
+
+
+def test_oir_snapshot_color2d():
+    """Test PoirFile snapshot COLOR2D: short UID format t<N>_<guid>_<blk>."""
+    fname = (
+        DATA / 'zenodo-22017632' / '06_snapshot' / 'snapshot_color_10x.poir'
+    )
+    if not fname.exists():
+        pytest.skip('zenodo-22017632 data not available')
+
+    with PoirFile(fname) as poir:
+        assert len(poir) == 1
+        oir = next(iter(poir.values()))
+        assert oir.sizes == {'S': 3, 'Y': 1024, 'X': 1024}
+        assert oir.shape == (3, 1024, 1024)
+        assert oir.dtype == numpy.dtype('uint8')
+        assert oir.colortype == 'RGB'
+        assert oir.bitspersample == 8
+        assert len(oir.channels) == 0
+        xml = oir.xml_metadata
+        assert METADATA.CAMERAIMAGE in xml
+        assert METADATA.LSMIMAGE not in xml
+        data = oir.asarray()
+        assert data.shape == (3, 1024, 1024)
+        assert int(numpy.sum(data, dtype=numpy.uint64)) == 458625561
 
 
 def test_oir_lsm_camera():
