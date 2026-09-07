@@ -37,7 +37,7 @@ produced by Olympus/Evident FluoView fluorescence microscopy software.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.7.28
+:Version: 2026.9.6
 :DOI: `10.5281/zenodo.18916509 <https://doi.org/10.5281/zenodo.18916509>`_
 
 Quickstart
@@ -59,14 +59,18 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.14, 3.14.7, 3.15.0b4 64-bit
-- `Numpy <https://pypi.org/project/numpy>`_ 2.5.1
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.15, 3.14.7, 3.15.0rc 64-bit
+- `Numpy <https://pypi.org/project/numpy>`_ 2.5.3
 - `Xarray <https://pypi.org/project/xarray>`_ 2026.7.0 (recommended)
 - `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.1 (optional)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.7.14 (optional)
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.8.23 (optional)
 
 Revisions
 ---------
+
+2026.9.6
+
+- Fix reading snapshot (COLOR2D) OIR files.
 
 2026.7.28
 
@@ -136,9 +140,11 @@ companion files named ``<basename>_00001``, ``_00002``, etc. (no extension).
 Companion files use the same binary format. The main file holds all metadata
 while companions contain additional pixel blocks.
 POIR files are ZIP archives containing one or more OIR files.
+MPOIR files are ZIP archives containing a ``matl.omp2info`` tile layout
+file and one POIR file per field of a mosaic acquisition.
 
 This library is not feature-complete. Writing OIR files, compressed pixel
-data, and mosaic acquisitions are not supported.
+data, and MPOIR files (mosaic acquisitions) are not supported.
 
 The library has been tested with only a limited number of files.
 
@@ -148,6 +154,10 @@ Other implementations for reading OIR files are
 
 Examples
 --------
+
+Import functions and classes used in these examples:
+
+>>> from oirfile import OirFile
 
 Read an image and metadata from an OIR file:
 
@@ -178,7 +188,7 @@ View the image and metadata in an OIR file from the console::
 
 from __future__ import annotations
 
-__version__ = '2026.7.28'
+__version__ = '2026.9.6'
 
 __all__ = [
     'FILE_EXTENSIONS',
@@ -2639,7 +2649,7 @@ class METADATA(enum.IntEnum):
 
 
 UID_PATTERN = re.compile(
-    r'(?:l(\d+))?(?:z(\d+))?(?:t(\d+))?_(\d+)_(\d+)_([0-9a-f-]+)_(\d+)$'
+    r'(?:l(\d+))?(?:z(\d+))?(?:t(\d+))?(?:_(\d+)_(\d+))?_([0-9a-f-]+)_(\d+)$'
 )
 
 
