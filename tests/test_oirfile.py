@@ -29,7 +29,7 @@
 
 """Unittests for the oirfile package.
 
-:Version: 2026.9.6
+:Version: 2026.10.22
 
 """
 
@@ -53,8 +53,11 @@ except ImportError:
 import oirfile
 from oirfile import (
     METADATA,
+    MpoirFile,
+    OirArea,
     OirFile,
     OirFileError,
+    OirGroup,
     OirReference,
     OirScanner,
     PoirFile,
@@ -569,6 +572,9 @@ def test_oir(memmap):
         assert oir.dtype == numpy.dtype('<u2')
         assert oir.nbytes == 41943040
         assert oir.size == 20971520
+
+        # producer
+        assert oir.producer == 'FLUOVIEW'
 
         # line-scan kymograph
         assert not oir.is_linescan
@@ -1166,28 +1172,16 @@ def test_oir_empty_dims():
         assert repr(oir) == "<OirFile 'Map_A01.oir' () uint16>"
 
 
-@pytest.mark.parametrize('memmap', [False, True])
-def test_imread(memmap):
-    """Test imread."""
-    fname = (
-        DATA
-        / 'imagesc-105684'
-        / '1202-interval_30sec_sequence_frame_z stack.oir'
-    )
-
-    data = imread(
-        fname, multifile=False, memmap=memmap, squeeze=True, asxarray=True
-    )
-    assert data.sizes == {'T': 5, 'Z': 8, 'C': 2, 'Y': 512, 'X': 512}
-    assert numpy.sum(data.data, dtype=numpy.uint64) == 9336857875
-
-
 def test_poir_stitch():
     """Test PoirFile stitch.poir: two OIR files, shapes, refs, dtypes."""
     fname = DATA / 'stitch.poir'
 
     with PoirFile(fname) as poir:
         assert len(poir) == 2
+        assert poir.filepath == os.path.abspath(fname)
+        assert poir.dirname == os.path.abspath(fname.parent)
+        assert poir.filename == 'stitch.poir'
+        assert poir.name == 'stitch.poir'
         names = list(poir)
         assert names[0] == 'Stitch_A01_G001^XY_Camera.oir'
         assert names[1] == 'Stitch_A01_G001_0001^3D_LSM.oir'
@@ -1221,6 +1215,131 @@ def test_poir_stitch():
         assert lsm_ref.dims == ('C', 'Y', 'X')
         assert lsm_ref.dtype == numpy.dtype('uint8')
         assert lsm_ref.line_roi is None
+
+
+def test_mpoir_from_zip():
+    """Test MpoirFile from .mpoir ZIP: 3 groups, 3 fields, reads OIR data."""
+    fname = (
+        DATA
+        / 'zenodo-22017632/07_multi_position'
+        / 'multi_position_3_fields.mpoir'
+    )
+    if not fname.exists():
+        pytest.skip(reason=f'{fname} not found')
+    with MpoirFile(fname) as mpoir:
+        str(mpoir)
+        repr(mpoir)
+        assert not mpoir.closed
+        assert mpoir.filepath == os.path.abspath(fname)
+        assert mpoir.dirname == os.path.abspath(fname.parent)
+        assert mpoir.filename == 'multi_position_3_fields.mpoir'
+        assert mpoir.name == 'multi_position_3_fields.mpoir'
+        assert mpoir.stage_overlap == 20
+        assert mpoir.map_image == 'Map_A01.oir'
+        assert mpoir.xml_metadata.startswith('<?xml')
+        assert len(mpoir.groups) == 3
+        assert len(mpoir) == 3
+        for group in mpoir.groups:
+            assert isinstance(group, OirGroup)
+            assert not group.stitching
+            assert group.stitch_image is None
+            assert group.num_x_areas == 1
+            assert group.num_y_areas == 1
+            assert len(group.areas) == 1
+            area = group.areas[0]
+            assert isinstance(area, OirArea)
+            assert area.poir_file is not None
+            assert area.poir_file.endswith('.poir')
+        for name, poir in mpoir.items():
+            assert name.endswith('.poir')
+            assert isinstance(poir, PoirFile)
+            assert poir.filepath == ''
+            assert poir.filename == ''
+            assert poir.dirname == ''
+            assert poir.name == name
+            assert len(poir) > 0
+            oir = next(iter(poir.values()))
+            assert isinstance(oir, OirFile)
+            data = oir.asarray()
+            assert data.shape == oir.shape
+    assert mpoir.closed
+
+
+def test_mpoir_from_omp2info():
+    """Test MpoirFile from matl.omp2info file."""
+    fname = DATA / 'zenodo-22017632/07_multi_position/mpoir/matl.omp2info'
+    if not fname.exists():
+        pytest.skip(reason=f'{fname} not found')
+    with MpoirFile(fname) as mpoir:
+        assert len(mpoir.groups) == 3
+        assert len(mpoir) == 3
+        assert mpoir.filepath == os.path.abspath(fname)
+        assert mpoir.dirname == os.path.abspath(fname.parent)
+        assert mpoir.filename == 'matl.omp2info'
+        assert mpoir.name == fname.parent.name
+        for poir in mpoir.values():
+            assert isinstance(poir, PoirFile)
+
+
+def test_mpoir_stitch_merged_only():
+    """Test MpoirFile stitch merged only: 1 group, stitching=True, 1 field."""
+    fname = DATA / 'zenodo-22017632/08_stitch_merged_only/matl.omp2info'
+    if not fname.exists():
+        pytest.skip(reason=f'{fname} not found')
+    with MpoirFile(fname) as mpoir:
+        assert len(mpoir.groups) == 1
+        group = mpoir.groups[0]
+        assert group.stitching
+        assert group.stitch_image == '260818_1715_002_G001.poir'
+        assert group.num_x_areas == 2
+        assert group.num_y_areas == 2
+        assert len(group.areas) == 4
+        for area in group.areas:
+            assert area.poir_file is None  # no per-area images, merged only
+        assert list(mpoir) == ['260818_1715_002_G001.poir']
+        poir = mpoir['260818_1715_002_G001.poir']
+        assert isinstance(poir, PoirFile)
+        assert len(poir) > 0
+
+
+def test_mpoir_stitch_per_area():
+    """Test MpoirFile stitch per area."""
+    # 1 group, 5 fields (1 stitch + 4 tiles)
+    fname = DATA / 'zenodo-22017632/09_stitch_per_area/matl.omp2info'
+    if not fname.exists():
+        pytest.skip(reason=f'{fname} not found')
+    with MpoirFile(fname) as mpoir:
+        assert len(mpoir.groups) == 1
+        group = mpoir.groups[0]
+        assert group.stitching
+        assert group.stitch_image == '260819_1445_000_G001.poir'
+        assert group.num_x_areas == 2
+        assert group.num_y_areas == 2
+        assert len(group.areas) == 4
+        for area in group.areas:
+            assert area.poir_file is not None
+        # stitch image first, then 4 per-area tiles
+        names = list(mpoir)
+        assert names[0] == '260819_1445_000_G001.poir'
+        assert len(names) == 5
+        for name in names:
+            assert isinstance(mpoir[name], PoirFile)
+
+
+@pytest.mark.parametrize('memmap', [False, True])
+def test_imread(memmap):
+    """Test imread."""
+    fname = (
+        DATA
+        / 'imagesc-105684'
+        / '1202-interval_30sec_sequence_frame_z stack.oir'
+    )
+
+    data = imread(
+        fname, multifile=False, memmap=memmap, squeeze=True, asxarray=True
+    )
+    assert data.sizes == {'T': 5, 'Z': 8, 'C': 2, 'Y': 512, 'X': 512}
+    assert numpy.sum(data.data, dtype=numpy.uint64) == 9336857875
 
 
 def test_imread_poir_default():
@@ -1304,6 +1423,24 @@ def test_glob_poir(fname):
             data = oir.asarray()
             assert data.shape == oir.shape
             assert data.dtype == oir.dtype
+
+
+@pytest.mark.parametrize(
+    'fname',
+    glob.glob('**/*.mpoir', root_dir=DATA, recursive=True),
+)
+def test_glob_mpoir(fname):
+    """Test read all MPOIR files."""
+    fname = DATA / fname
+    with MpoirFile(fname) as mpoir:
+        str(mpoir)
+        repr(mpoir)
+        assert len(mpoir) > 0
+        assert len(mpoir.groups) > 0
+        for name, poir in mpoir.items():
+            assert name
+            assert isinstance(poir, PoirFile)
+            assert len(poir) > 0
 
 
 if __name__ == '__main__':
