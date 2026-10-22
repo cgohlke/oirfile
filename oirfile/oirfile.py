@@ -29,15 +29,16 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-"""Read Olympus/Evident OIR and POIR files.
+"""Read Olympus/Evident OIR, POIR, and MPOIR files.
 
 Oirfile is a Python library to read images and metadata from OIR (Olympus
-Image Format Raw) files and POIR archives (ZIP collections of OIR files)
-produced by Olympus/Evident FluoView fluorescence microscopy software.
+Image Format Raw) files, POIR archives (ZIP collections of OIR files), and
+MPOIR archives (ZIP collections of POIR files) produced by Olympus/Evident
+FluoView fluorescence microscopy software.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.9.6
+:Version: 2026.10.22
 :DOI: `10.5281/zenodo.18916509 <https://doi.org/10.5281/zenodo.18916509>`_
 
 Quickstart
@@ -48,7 +49,8 @@ Install the oirfile package and all dependencies from the
 
     python -m pip install -U oirfile[all]
 
-See `Examples`_ for using the programming interface.
+See `Examples`_ and `Documentation <https://www.cgohlke.com/docs/oirfile/>`_
+for using the programming interface.
 
 Source code and support are available on
 `GitHub <https://github.com/cgohlke/oirfile>`_.
@@ -59,14 +61,26 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.15, 3.14.7, 3.15.0rc 64-bit
-- `Numpy <https://pypi.org/project/numpy>`_ 2.5.3
-- `Xarray <https://pypi.org/project/xarray>`_ 2026.7.0 (recommended)
-- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.1 (optional)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.8.23 (optional)
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.9, 3.15.1 64-bit
+- `Numpy <https://pypi.org/project/numpy>`_ 2.5.4
+- `Xarray <https://pypi.org/project/xarray>`_ 2026.9.0 (recommended)
+- `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.2 (optional)
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.10.15 (optional)
 
 Revisions
 ---------
+
+2026.10.22
+
+- Support MPOIR archives via MpoirFile class.
+- Read OirFile.producer software name from file header.
+- Recover blocks by walking chain when index is unusable (untested).
+- Warn when returning partial data from OIR files.
+- Preserve gaps of missing planes in partial OIR files.
+- Fix reading planes truncated mid-sample.
+- Fix UID axis parsing with order-independent matching.
+- Fix reading multi-channel line scans.
+- Use struct.unpack_from when possible.
 
 2026.9.6
 
@@ -87,26 +101,6 @@ Revisions
 
 2026.4.25
 
-- Use full name unit strings in coord_units (breaking).
-- Drop support for numpy 2.0 (SPEC0).
-
-2026.4.18
-
-- Omit axes from coords when no meaningful metadata is available (breaking).
-- Add OirReference class for reference images and their line ROI coordinates.
-- Add thumbnail and reference properties to OirFile (#3).
-- Add coord_offsets and coord_scales properties to OirFile.
-- Add bitspersample and colortype properties to OirFile.
-- Normalize colortype "GlayScale" to "GrayScale".
-- Use per-frame positions for lambda (L) axis coordinates.
-
-2026.3.28
-
-- Fix reading long line scan where Y exceeds per-frame height.
-
-2026.3.8
-
-- Initial alpha release.
 - …
 
 Notes
@@ -144,7 +138,7 @@ MPOIR files are ZIP archives containing a ``matl.omp2info`` tile layout
 file and one POIR file per field of a mosaic acquisition.
 
 This library is not feature-complete. Writing OIR files, compressed pixel
-data, and MPOIR files (mosaic acquisitions) are not supported.
+data, and stitching mosaic tiles are not supported.
 
 The library has been tested with only a limited number of files.
 
@@ -188,14 +182,17 @@ View the image and metadata in an OIR file from the console::
 
 from __future__ import annotations
 
-__version__ = '2026.9.6'
+__version__ = '2026.10.22'
 
 __all__ = [
     'FILE_EXTENSIONS',
     'METADATA',
+    'MpoirFile',
+    'OirArea',
     'OirChannel',
     'OirFile',
     'OirFileError',
+    'OirGroup',
     'OirReference',
     'OirScanner',
     'PoirFile',
@@ -343,7 +340,7 @@ def imread(
 
 
 class OirFileError(ValueError):
-    """Exception to indicate invalid OIR file structure."""
+    """Exception to indicate invalid OIR, POIR, or MPOIR file structure."""
 
 
 class BinaryFile:
@@ -844,6 +841,7 @@ class OirFile(BinaryFile):
     _companion_files: list[str]  # paths of companion files
     _file_cache: FileCache | None  # open companion files
     _bmp_block: tuple[int, int] | None  # (offset, length) or None
+    _producer: str  # producer software from header
     _ref_depth: int  # reference image bytes per sample, 0 = use main
     _ref_size: tuple[int, int]  # reference image (width, height), 0 = unknown
     _line_roi: tuple[float, float, float, float] | None
@@ -878,6 +876,9 @@ class OirFile(BinaryFile):
         except OirFileError:
             self.close()
             raise
+        except NotImplementedError:
+            self.close()
+            raise
         except Exception as exc:
             self.close()
             raise OirFileError('invalid OIR file') from exc
@@ -885,7 +886,7 @@ class OirFile(BinaryFile):
     def _parse(self) -> None:
         """Parse OIR file header, block index, and metadata."""
         # header
-        header = self._read_at(0, 48)
+        header = self._read_at(0, 96)
         if len(header) < 48:
             msg = f'not an OIR file, invalid {header=!r}'
             raise OirFileError(msg)
@@ -894,17 +895,63 @@ class OirFile(BinaryFile):
             msg = f'not an OIR file, invalid {magic=!r}'
             raise OirFileError(msg)
         # header[16:32]  # unknown fields (12, 0, 1, 2)
-        file_size, index_pos = struct.unpack('<QQ', header[32:48])
+        declared_size, index_pos = struct.unpack_from('<QQ', header, 32)
+        self._producer = (
+            bytes(header[72:80])
+            .decode('ascii', errors='replace')
+            .rstrip('\x00')
+            if len(header) >= 80
+            else ''
+        )
 
-        # block index: read from index_pos to end of file in one shot
-        index_data = self._read_at(index_pos, file_size - index_pos)
-        # index_data[0:4]  # 0xFFFFFFFF marker
-        n = (len(index_data) - 4) // 8
-        block_offsets: list[int] = []
-        for (offset,) in struct.iter_unpack('<Q', index_data[4 : 4 + n * 8]):
-            if offset == 0 or offset > file_size:
-                break
-            block_offsets.append(offset)
+        actual_size = self.filesize
+        if declared_size > actual_size:
+            # TODO: test this with truncated OIR file
+            logger().warning(
+                '%r appears truncated: declared %d, actual %d bytes',
+                self._name,
+                declared_size,
+                actual_size,
+            )
+        # elif actual_size > declared_size:
+        #     # this is a common case
+        #     logger().debug(
+        #         '%r has %d trailing bytes after declared size',
+        #         self._name,
+        #         actual_size - declared_size,
+        #     )
+
+        # block index
+        index_data = self._read_at(index_pos, declared_size - index_pos)
+        block_offsets: list[int]
+        if (
+            len(index_data) < 4
+            or struct.unpack_from('<I', index_data)[0] != 0xFFFFFFFF
+        ):
+            # TODO: obtain OIR file with bad index for testing
+            # 0xFFFFFFFF marker and offset 96 are empirically observed
+            logger().warning(
+                '%r has bad block index, recovering by chain walk',
+                self._name,
+            )
+            block_offsets = OirFile._recover_block_offsets(
+                self._read_at, 96, declared_size
+            )
+            msg = (
+                f'bad block index, recovered {block_offsets=!r}. '
+                'Please submit a sample file at '
+                'https://github.com/cgohlke/oirfile/issues'
+            )
+            raise NotImplementedError(msg)
+        else:  # noqa: RET506
+            n = (len(index_data) - 4) // 8
+            block_offsets = []
+            for (offset,) in struct.iter_unpack(
+                '<Q', index_data[4 : 4 + n * 8]
+            ):
+                if offset == 0 or offset > declared_size:
+                    break
+                block_offsets.append(offset)
 
         # read block headers and categorize
         uid_pixel_pairs: list[tuple[str, int, int, int]] = []
@@ -918,10 +965,10 @@ class OirFile(BinaryFile):
             # read block header (8) + UID meta (12)
             # non-UID blocks only use the first 8 bytes
             header = self._read_at(off, 20)
-            length, btype = struct.unpack('<II', header[:8])
+            length, btype = struct.unpack_from('<II', header)
 
             if btype == BLOCK.UID:
-                _, _, uid_len = struct.unpack('<III', header[8:20])
+                _, _, uid_len = struct.unpack_from('<III', header, 8)
                 uid = bytes(self._read_at(off + 20, uid_len)).decode('ascii')
                 # next block in index should be the paired pixel block
                 if i + 1 < len(block_offsets):
@@ -1038,13 +1085,17 @@ class OirFile(BinaryFile):
             except FileNotFoundError:
                 break
             for uid, file_index, pixel_offset, pixel_length in pairs:
-                match = UID_PATTERN.match(uid)
+                match = UID_SUFFIX_RE.search(uid)
                 if match is None:
                     continue
-                l_str, z_str, t_str, _a, _b, chan_guid, _blk = match.groups()
-                l_idx = int(l_str) if l_str else 0
-                z_idx = int(z_str) if z_str else 0
-                t_idx = int(t_str) if t_str else 0
+                _a, _b, chan_guid, _blk = match.groups()
+                axes = {
+                    m.group(1): int(m.group(2))
+                    for m in UID_AXIS_RE.finditer(uid[: match.start()])
+                }
+                l_idx = axes.get('l', 0)
+                z_idx = axes.get('z', 0)
+                t_idx = axes.get('t', 0)
                 key = (t_idx, l_idx, z_idx, chan_guid)
                 if key not in self._pixel_map:
                     self._pixel_map[key] = []
@@ -1104,22 +1155,45 @@ class OirFile(BinaryFile):
         frame_props: list[str] = []
         try:
             with BinaryFile(path, memmap=self.memmapped) as bf:
-                header = bf._read_at(0, 48)
+                header = bf._read_at(0, 96)
                 if len(header) < 48 or header[:16] != b'OLYMPUSRAWFORMAT':
                     logger().warning(
                         'companion %r is not a valid OIR file', path
                     )
                     return [], []
-                file_size, index_pos = struct.unpack('<QQ', header[32:48])
-                index_data = bf._read_at(index_pos, file_size - index_pos)
-                n = (len(index_data) - 4) // 8
-                block_offsets: list[int] = []
-                for (offset,) in struct.iter_unpack(
-                    '<Q', index_data[4 : 4 + n * 8]
+                declared_size, index_pos = struct.unpack_from(
+                    '<QQ', header, 32
+                )
+                if bf.filesize < declared_size:
+                    logger().warning('companion %r appears truncated', path)
+                index_data = bf._read_at(index_pos, declared_size - index_pos)
+                if (
+                    len(index_data) < 4
+                    or struct.unpack_from('<I', index_data)[0] != 0xFFFFFFFF
                 ):
-                    if offset == 0 or offset > file_size:
-                        break
-                    block_offsets.append(offset)
+                    logger().warning(
+                        'companion %r has bad block index, '
+                        'recovering by chain walk',
+                        path,
+                    )
+                    block_offsets: list[int] = OirFile._recover_block_offsets(
+                        bf._read_at, 96, declared_size
+                    )
+                    msg = (
+                        f'bad block index, recovered {block_offsets=!r}. '
+                        'Please submit a sample file at '
+                        'https://github.com/cgohlke/oirfile/issues'
+                    )
+                    raise NotImplementedError(msg)
+                else:  # noqa: RET506
+                    n = (len(index_data) - 4) // 8
+                    block_offsets = []
+                    for (offset,) in struct.iter_unpack(
+                        '<Q', index_data[4 : 4 + n * 8]
+                    ):
+                        if offset == 0 or offset > declared_size:
+                            break
+                        block_offsets.append(offset)
                 i = 0
                 while i < len(block_offsets):
                     off = block_offsets[i]
@@ -1128,12 +1202,12 @@ class OirFile(BinaryFile):
                     header = bf._read_at(off, 20)
                     if len(header) < 8:
                         break
-                    length, btype = struct.unpack('<II', header[:8])
+                    length, btype = struct.unpack_from('<II', header)
                     if btype == BLOCK.UID:
                         if len(header) < 20:
                             i += 1
                             continue
-                        _, _, uid_len = struct.unpack('<III', header[8:20])
+                        _, _, uid_len = struct.unpack_from('<III', header, 8)
                         uid = bytes(bf._read_at(off + 20, uid_len)).decode(
                             'ascii'
                         )
@@ -1413,15 +1487,17 @@ class OirFile(BinaryFile):
                     )
                 continue
 
-            match = UID_PATTERN.match(uid)
+            match = UID_SUFFIX_RE.search(uid)
             if match is None:
                 continue
-
-            l_str, z_str, t_str, _a, _b, chan_guid, _blk = match.groups()
-
-            l_idx = int(l_str) if l_str else 0
-            z_idx = int(z_str) if z_str else 0
-            t_idx = int(t_str) if t_str else 0
+            _a, _b, chan_guid, _blk = match.groups()
+            axes = {
+                m.group(1): int(m.group(2))
+                for m in UID_AXIS_RE.finditer(uid[: match.start()])
+            }
+            l_idx = axes.get('l', 0)
+            z_idx = axes.get('z', 0)
+            t_idx = axes.get('t', 0)
             key = (t_idx, l_idx, z_idx, chan_guid)
             if key not in self._pixel_map:
                 self._pixel_map[key] = []
@@ -1462,6 +1538,25 @@ class OirFile(BinaryFile):
                         self._frame_positions[axis_type] = []
                     self._frame_positions[axis_type].append(position)
 
+    @staticmethod
+    def _recover_block_offsets(
+        read: Any,
+        start: int,
+        end: int,
+        /,
+    ) -> list[int]:
+        """Return block offsets from walking chain when index is unusable."""
+        offsets: list[int] = []
+        pos = start
+        while pos + 8 <= end:
+            data = read(pos, 8)
+            if len(data) < 8:
+                break
+            (payload_len,) = struct.unpack_from('<I', data)
+            offsets.append(pos)
+            pos += 8 + payload_len
+        return offsets
+
     @cached_property
     def dtype(self) -> numpy.dtype[Any]:
         """NumPy data type of image."""
@@ -1491,21 +1586,11 @@ class OirFile(BinaryFile):
         if not self._pixel_map:
             return {}
 
-        t_vals: set[int] = set()
-        la_vals: set[int] = set()
-        z_vals: set[int] = set()
-        chan_ids: set[str] = set()
-
-        for t, la, z, chan in self._pixel_map:
-            t_vals.add(t)
-            la_vals.add(la)
-            z_vals.add(z)
-            chan_ids.add(chan)
-
-        nt = len(t_vals)
-        nl = len(la_vals)
-        nz = len(z_vals)
-        nc = len(chan_ids)
+        extents = self._axis_extents
+        nt = extents[0][1]
+        nl = extents[1][1]
+        nz = extents[2][1]
+        nc = len({chan for _, _, _, chan in self._pixel_map})
 
         # RGB channels are labeled 'S' (samples), others 'C'
         chan_label = 'S' if self._frame.colortype == 'RGB' else 'C'
@@ -1557,6 +1642,17 @@ class OirFile(BinaryFile):
 
         return sizes
 
+    @cached_property
+    def _axis_extents(self) -> tuple[tuple[int, int], ...]:
+        """Return (base, size) of T, L, and Z axis indices in pixel map."""
+        extents: list[tuple[int, int]] = []
+        t_ids, l_ids, z_ids, _ = zip(*self._pixel_map, strict=True)
+        for ids in (t_ids, l_ids, z_ids):
+            # companion files opened alone may start at later index
+            base = min(ids)
+            extents.append((base, max(ids) - base + 1))
+        return tuple(extents)
+
     @property
     def shape(self) -> tuple[int, ...]:
         """Shape of image."""
@@ -1587,6 +1683,11 @@ class OirFile(BinaryFile):
         for i in self.sizes.values():
             size *= i
         return size
+
+    @property
+    def producer(self) -> str:
+        """Producer of file."""
+        return self._producer
 
     @cached_property
     def channels(self) -> tuple[OirChannel, ...]:
@@ -1945,7 +2046,7 @@ class OirFile(BinaryFile):
             data = data[4:]
         return data
 
-    def _get_ordered_channel_guids(self) -> list[str]:
+    def _get_ordered_channel_guids(self) -> tuple[str, ...]:
         """Return channel GUIDs in order from pixel map."""
         chan_ids: set[str] = set()
         for _, _, _, chan in self._pixel_map:
@@ -1959,7 +2060,7 @@ class OirFile(BinaryFile):
                 chan_ids.discard(ch.id)
         # append any remaining channels not in metadata
         ordered.extend(sorted(chan_ids))
-        return ordered
+        return tuple(ordered)
 
     @override
     @cached_property
@@ -1991,8 +2092,8 @@ class OirFile(BinaryFile):
 
         The mapping maps :py:class:`METADATA` integer keys to lists of raw XML
         strings for each metadata block type present in the file.
-        Most types have one entry; ``METADATA.LUT`` and
-        ``METADATA.CAMERAIMAGE`` may have multiple (one per channel);
+        Most types have one entry. ``METADATA.LUT`` and
+        ``METADATA.CAMERAIMAGE`` may have multiple (one per channel).
         ``METADATA.FRAMEPROPERTIES`` has one entry per acquired plane.
 
         """
@@ -2053,28 +2154,8 @@ class OirFile(BinaryFile):
 
         channel_guids = self._get_ordered_channel_guids()
 
-        # determine dimension indices
-        dim_names = tuple(sizes.keys())
-        has_t = ('T' in dim_names) and not self.is_linescan
-        has_l = 'L' in dim_names
-        has_z = 'Z' in dim_names
-        has_c = 'C' in dim_names or 'S' in dim_names
-
-        # get sorted unique values for each dimension
-        t_vals_set: set[int] = set()
-        l_vals_set: set[int] = set()
-        z_vals_set: set[int] = set()
-        for t, la, z, _ in self._pixel_map:
-            t_vals_set.add(t)
-            l_vals_set.add(la)
-            z_vals_set.add(z)
-        t_vals = sorted(t_vals_set)
-        l_vals = sorted(l_vals_set)
-        z_vals = sorted(z_vals_set)
-
-        t_map = {v: i for i, v in enumerate(t_vals)}
-        l_map = {v: i for i, v in enumerate(l_vals)}
-        z_map = {v: i for i, v in enumerate(z_vals)}
+        is_linescan = self.is_linescan
+        (t_base, _), (l_base, _), (z_base, _) = self._axis_extents
         c_map = {v: i for i, v in enumerate(channel_guids)}
 
         for (
@@ -2085,14 +2166,17 @@ class OirFile(BinaryFile):
         ), blocks in self._pixel_map.items():
             # compute indices into output array
             idx: list[int | slice] = []
-            if has_t:
-                idx.append(t_map[t_idx])
-            if has_l:
-                idx.append(l_map[l_idx])
-            if has_z:
-                idx.append(z_map[z_idx])
-            if has_c:
-                idx.append(c_map.get(chan_guid, 0))
+            for dim in sizes:
+                if dim == 'T' and not is_linescan:
+                    idx.append(t_idx - t_base)
+                elif dim == 'L':
+                    idx.append(l_idx - l_base)
+                elif dim == 'Z':
+                    idx.append(z_idx - z_base)
+                elif dim in {'C', 'S'}:
+                    idx.append(c_map.get(chan_guid, 0))
+                else:
+                    idx.append(slice(None))
 
             # read pixel blocks for this plane
             chunks = []
@@ -2109,19 +2193,36 @@ class OirFile(BinaryFile):
                         )
                     )
             plane_bytes = b''.join(chunks)
-
+            # truncated data may end mid-sample
             plane_data: NDArray[Any] = numpy.frombuffer(
-                plane_bytes, dtype=self._frame.dtype
+                plane_bytes,
+                dtype=self._frame.dtype,
+                count=len(plane_bytes) // self._frame.dtype.itemsize,
             )
             y_size = sizes.get(
                 'T' if self.is_linescan else 'Y', self._frame.height
             )
             expected = y_size * self._frame.width
-            if len(plane_data) >= expected:
+            if len(plane_data) > 0:
+                # detect and pad incomplete planes
+                if len(plane_data) < expected:
+                    logger().warning(
+                        'incomplete plane at (t=%d, l=%d, z=%d, chan=%s): '
+                        '%d < %d bytes; padding with zeros',
+                        t_idx,
+                        l_idx,
+                        z_idx,
+                        chan_guid,
+                        len(plane_data) * self._frame.dtype.itemsize,
+                        expected * self._frame.dtype.itemsize,
+                    )
+                    padded = numpy.zeros(expected, dtype=self._frame.dtype)
+                    padded[: len(plane_data)] = plane_data
+                    plane_data = padded
+
                 plane_data = plane_data[:expected].reshape(
                     y_size, self._frame.width
                 )
-                idx.extend([slice(None), slice(None)])
                 out[tuple(idx)] = plane_data
 
         return out
@@ -2186,6 +2287,8 @@ class PoirFile(collections.abc.Mapping[str, OirFile]):
     """
 
     _squeeze: bool
+    _path: str
+    _name: str
     _zipfile: zipfile.ZipFile
     _names: list[str]  # OIR entry names in archive order
     _cache: dict[str, OirFile]  # open OirFile instances keyed by name
@@ -2197,6 +2300,7 @@ class PoirFile(collections.abc.Mapping[str, OirFile]):
         *,
         squeeze: bool = True,
     ) -> None:
+        self._path = ''
         self._squeeze = bool(squeeze)
         self._cache = {}
         try:
@@ -2208,6 +2312,13 @@ class PoirFile(collections.abc.Mapping[str, OirFile]):
             for info in self._zipfile.infolist()
             if info.filename.lower().endswith('.oir')
         ]
+        if isinstance(file, (str, os.PathLike)):
+            self._path = os.path.abspath(file)
+        self._name = (
+            os.path.basename(self._path)
+            if self._path
+            else getattr(file, 'name', None) or type(file).__name__
+        )
 
     @override
     def __getitem__(self, name: str) -> OirFile:
@@ -2229,7 +2340,7 @@ class PoirFile(collections.abc.Mapping[str, OirFile]):
 
     @override
     def __repr__(self) -> str:
-        return f'<PoirFile ({len(self._names)} OIR files)>'
+        return f'<PoirFile {self._name!r} ({len(self._names)} OIR files)>'
 
     def __str__(self) -> str:
         lines = [repr(self)]
@@ -2244,6 +2355,26 @@ class PoirFile(collections.abc.Mapping[str, OirFile]):
     def closed(self) -> bool:
         """File is closed."""
         return self._zipfile.fp is None
+
+    @property
+    def filepath(self) -> str:
+        """Absolute path to file, or empty string if no path is available."""
+        return self._path
+
+    @property
+    def filename(self) -> str:
+        """Basename of file path, or empty string if no path is available."""
+        return os.path.basename(self._path)
+
+    @property
+    def dirname(self) -> str:
+        """Directory containing file, or empty string if no path available."""
+        return os.path.dirname(self._path)
+
+    @property
+    def name(self) -> str:
+        """Display name of file."""
+        return self._name
 
     def close(self) -> None:
         """Close POIR file and all open OIR files."""
@@ -2263,6 +2394,340 @@ class PoirFile(collections.abc.Mapping[str, OirFile]):
         traceback: TracebackType | None,
     ) -> None:
         self.close()
+
+
+@final
+class MpoirFile(collections.abc.Mapping[str, PoirFile]):
+    """MPOIR file or directory with matl.omp2info tile layout.
+
+    MPOIR files are ZIP archives containing an ``matl.omp2info`` tile layout
+    file and one POIR file per field of a mosaic or multi-position acquisition.
+    ``MpoirFile`` also handles standalone ``matl.omp2info`` files found
+    alongside POIR files on the filesystem.
+
+    ``MpoirFile`` maps POIR file names to lazily opened :py:class:`PoirFile`
+    instances.
+
+    ``MpoirFile`` instances must be closed with :py:meth:`MpoirFile.close`,
+    which is automatically called when using the 'with' context manager.
+
+    Parameters:
+        file:
+            Path to ``.mpoir`` or ``matl.omp2info`` file.
+        squeeze:
+            Passed to each :py:class:`PoirFile`.
+
+    Raises:
+        OirFileError: File is not a valid MPOIR archive or omp2info layout.
+
+    """
+
+    _zipfile: zipfile.ZipFile | None
+    # entry-name prefix within the ZIP for sibling POIR files
+    _omp2info_prefix: str
+    _dir: str
+    _path: str
+    _name: str
+    _names: tuple[str, ...]
+    _cache: dict[str, PoirFile]
+    _groups: tuple[OirGroup, ...]
+    _stage_overlap: int | None
+    _map_image: str | None
+    _xml_metadata: str
+    _squeeze: bool
+    _closed: bool
+
+    def __init__(
+        self,
+        file: str | os.PathLike[Any],
+        /,
+        *,
+        squeeze: bool = True,
+    ) -> None:
+        self._squeeze = bool(squeeze)
+        self._zipfile = None
+        self._omp2info_prefix = ''
+        self._dir = ''
+        self._path = ''
+        self._cache = {}
+        self._closed = False
+
+        path = os.fspath(file)
+
+        if os.path.isfile(path):
+            self._path = os.path.abspath(path)
+            ext = os.path.splitext(path)[-1].lower()
+            if ext == '.mpoir':
+                try:
+                    self._zipfile = zipfile.ZipFile(path, 'r')
+                except zipfile.BadZipFile as exc:
+                    msg = 'not an MPOIR file, invalid ZIP archive'
+                    raise OirFileError(msg) from exc
+                names = self._zipfile.namelist()
+                omp2info_entry = next(
+                    (
+                        n
+                        for n in names
+                        if n == 'matl.omp2info' or n.endswith('/matl.omp2info')
+                    ),
+                    None,
+                )
+                if omp2info_entry is None:
+                    self._zipfile.close()
+                    msg = 'MPOIR archive contains no matl.omp2info'
+                    raise OirFileError(msg)
+                self._omp2info_prefix = omp2info_entry[: -len('matl.omp2info')]
+                xml = self._zipfile.read(omp2info_entry).decode()
+                self._name = os.path.basename(path)
+            elif (
+                os.path.basename(path) == 'matl.omp2info' or ext == '.omp2info'
+            ):
+                self._dir = os.path.dirname(os.path.abspath(path))
+                with open(path, encoding='utf-8') as fh:
+                    xml = fh.read()
+                self._name = os.path.basename(self._dir)
+            else:
+                msg = f'expected .mpoir or matl.omp2info, got {path!r}'
+                raise ValueError(msg)
+        else:
+            msg = f'{path!r} is not a file'
+            raise ValueError(msg)
+
+        self._xml_metadata = xml
+        (
+            self._groups,
+            self._stage_overlap,
+            self._map_image,
+            self._names,
+        ) = MpoirFile._parse_omp2info(xml)
+
+    @override
+    def __getitem__(self, name: str) -> PoirFile:
+        if name not in self._cache:
+            if name not in self._names:
+                raise KeyError(name)
+            if self._zipfile is not None:
+                stream = io.BytesIO(
+                    self._zipfile.read(self._omp2info_prefix + name)
+                )
+                stream.name = name
+                self._cache[name] = PoirFile(stream, squeeze=self._squeeze)
+            else:
+                self._cache[name] = PoirFile(
+                    os.path.join(self._dir, name), squeeze=self._squeeze
+                )
+        return self._cache[name]
+
+    @override
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._names)
+
+    @override
+    def __len__(self) -> int:
+        return len(self._names)
+
+    @override
+    def __repr__(self) -> str:
+        return (
+            f'<MpoirFile {self._name!r}'
+            f' ({len(self)} POIR files, {len(self._groups)} groups)>'
+        )
+
+    def __str__(self) -> str:
+        lines = [repr(self)]
+        for name in self._names:
+            if name in self._cache:
+                lines.append(f'  {self._cache[name]}')
+            else:
+                lines.append(f'  {name}')
+        return '\n'.join(lines)
+
+    @property
+    def name(self) -> str:
+        """Name of opened file or directory."""
+        return self._name
+
+    @property
+    def filepath(self) -> str:
+        """Absolute path to file, or empty string if no path is available."""
+        return self._path
+
+    @property
+    def filename(self) -> str:
+        """Basename of file path, or empty string if no path is available."""
+        return os.path.basename(self._path)
+
+    @property
+    def dirname(self) -> str:
+        """Directory containing file, or empty string if no path available."""
+        return os.path.dirname(self._path)
+
+    @property
+    def closed(self) -> bool:
+        """File is closed."""
+        return self._closed
+
+    @property
+    def groups(self) -> tuple[OirGroup, ...]:
+        """Acquisition groups from matl.omp2info."""
+        return self._groups
+
+    @property
+    def stage_overlap(self) -> int | None:
+        """Stage overlap in pixels from matl:stage/matl:overlap."""
+        return self._stage_overlap
+
+    @property
+    def map_image(self) -> str | None:
+        """Reference map OIR filename from matl:map/matl:image."""
+        return self._map_image
+
+    @property
+    def xml_metadata(self) -> str:
+        """Raw XML string content of matl.omp2info."""
+        return self._xml_metadata
+
+    def close(self) -> None:
+        """Close MPOIR file and all open POIR files."""
+        for poir in self._cache.values():
+            poir.close()
+        self._cache.clear()
+        if self._zipfile is not None:
+            with contextlib.suppress(Exception):
+                self._zipfile.close()
+        self._closed = True
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    @staticmethod
+    def _parse_omp2info(
+        xml: str,
+    ) -> tuple[tuple[OirGroup, ...], int | None, str | None, tuple[str, ...]]:
+        """Return metadata from omp2info XML.
+
+        Return (groups, stage_overlap, map_image, poir_names).
+
+        """
+        # capture xmlns: prefix-URI declarations before ElementTree strips them
+        ns: dict[str, str] = {}
+        for _, (prefix, uri) in ElementTree.iterparse(
+            io.StringIO(xml), events=['start-ns']
+        ):
+            ns[prefix] = uri
+
+        def q(prefix: str, local: str) -> str:
+            uri = ns.get(prefix, '')
+            return f'{{{uri}}}{local}' if uri else local
+
+        root = ElementTree.fromstring(xml)
+
+        stage_overlap: int | None = None
+        stage_el = root.find(q('matl', 'stage'))
+        if stage_el is not None:
+            ol = stage_el.find(q('matl', 'overlap'))
+            if ol is not None and ol.text:
+                with contextlib.suppress(ValueError):
+                    stage_overlap = int(ol.text)
+
+        map_image: str | None = None
+        map_el = root.find(q('matl', 'map'))
+        if map_el is not None:
+            img_el = map_el.find(q('matl', 'image'))
+            if img_el is not None:
+                map_image = img_el.text
+
+        poir_names: list[str] = []
+        groups: list[OirGroup] = []
+        seen: set[str] = set()
+
+        for group_el in root.iterfind(q('matl', 'group')):
+            objectid = group_el.get('objectId', '')
+
+            stitch_el = group_el.find(q('matl', 'stitching'))
+            stitching = stitch_el is not None and stitch_el.text == 'true'
+
+            stitch_img_el = group_el.find(q('matl', 'stitchImage'))
+            stitch_image: str | None = (
+                stitch_img_el.text if stitch_img_el is not None else None
+            )
+            if stitch_image and stitch_image not in seen:
+                poir_names.append(stitch_image)
+                seen.add(stitch_image)
+
+            num_x = num_y = 1
+            area_info_el = group_el.find(q('matl', 'areaInfo'))
+            if area_info_el is not None:
+                nx = area_info_el.find(q('matl', 'numOfXAreas'))
+                ny = area_info_el.find(q('matl', 'numOfYAreas'))
+                with contextlib.suppress(ValueError, TypeError):
+                    if nx is not None and nx.text:
+                        num_x = int(nx.text)
+                    if ny is not None and ny.text:
+                        num_y = int(ny.text)
+
+            x_nm = y_nm = width_nm = height_nm = None
+            region_el = group_el.find(q('marker', 'regionInfo'))
+            if region_el is not None:
+                coords_el = region_el.find(q('marker', 'coordinates'))
+                if coords_el is not None:
+                    with contextlib.suppress(ValueError, TypeError):
+                        x_nm = float(coords_el.get('x', ''))
+                        y_nm = float(coords_el.get('y', ''))
+                        width_nm = float(coords_el.get('width', ''))
+                        height_nm = float(coords_el.get('height', ''))
+
+            areas: list[OirArea] = []
+            for area_el in group_el.iterfind(q('matl', 'area')):
+                disabled = area_el.get('disabled', 'false').lower() == 'true'
+                poir_el = area_el.find(q('matl', 'image'))
+                poir_file: str | None = (
+                    poir_el.text if poir_el is not None else None
+                )
+                xi = yi = 0
+                xi_el = area_el.find(q('matl', 'xIndex'))
+                yi_el = area_el.find(q('matl', 'yIndex'))
+                with contextlib.suppress(ValueError, TypeError):
+                    if xi_el is not None and xi_el.text:
+                        xi = int(xi_el.text)
+                    if yi_el is not None and yi_el.text:
+                        yi = int(yi_el.text)
+                areas.append(
+                    OirArea(
+                        poir_file=poir_file,
+                        x_index=xi,
+                        y_index=yi,
+                        disabled=disabled,
+                    )
+                )
+                if poir_file and poir_file not in seen:
+                    poir_names.append(poir_file)
+                    seen.add(poir_file)
+
+            groups.append(
+                OirGroup(
+                    objectid=objectid,
+                    stitching=stitching,
+                    stitch_image=stitch_image,
+                    num_x_areas=num_x,
+                    num_y_areas=num_y,
+                    x_nm=x_nm,
+                    y_nm=y_nm,
+                    width_nm=width_nm,
+                    height_nm=height_nm,
+                    areas=tuple(areas),
+                )
+            )
+
+        return tuple(groups), stage_overlap, map_image, tuple(poir_names)
 
 
 class OirReference:
@@ -2436,7 +2901,7 @@ class OirReference:
             scales['X'] = self._oir._pixel_length_x
         return scales
 
-    def _get_ordered_guids(self) -> list[str]:
+    def _get_ordered_guids(self) -> tuple[str, ...]:
         """Return channel GUIDs in order."""
         guids = set(self._pixel_map)
         ordered: list[str] = []
@@ -2445,7 +2910,7 @@ class OirReference:
                 ordered.append(ch.id)
                 guids.discard(ch.id)
         ordered.extend(sorted(guids))
-        return ordered
+        return tuple(ordered)
 
     def asarray(self, *, out: OutputType = None) -> NDArray[Any]:
         """Return reference image data as NumPy array.
@@ -2470,11 +2935,27 @@ class OirReference:
             for offset, length in blocks:
                 chunks.append(self._oir._read_at(offset, length))
             plane_bytes = b''.join(chunks)
+            # truncated data may end mid-sample
             plane: NDArray[Any] = numpy.frombuffer(
-                plane_bytes, dtype=self.dtype
+                plane_bytes,
+                dtype=self.dtype,
+                count=len(plane_bytes) // self.dtype.itemsize,
             )
             expected = self._height * self._width
-            if len(plane) >= expected:
+            if len(plane) > 0:
+                # detect and pad incomplete planes
+                if len(plane) < expected:
+                    logger().warning(
+                        'incomplete reference plane at chan=%s: '
+                        '%d < %d bytes; padding with zeros',
+                        guid,
+                        len(plane) * self.dtype.itemsize,
+                        expected * self.dtype.itemsize,
+                    )
+                    padded = numpy.zeros(expected, dtype=self.dtype)
+                    padded[: len(plane)] = plane
+                    plane = padded
+
                 plane = plane[:expected].reshape(self._height, self._width)
                 if has_c:
                     out[ci] = plane
@@ -2595,6 +3076,58 @@ class OirChannel:
     """Emission end wavelength in nm or None."""
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class OirArea:
+    """Tile or field area from matl.omp2info."""
+
+    poir_file: str | None
+    """POIR filename for this area or None for stitch-only areas."""
+
+    x_index: int
+    """Grid column index."""
+
+    y_index: int
+    """Grid row index."""
+
+    disabled: bool
+    """Area is disabled in acquisition."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class OirGroup:
+    """Acquisition group from matl.omp2info."""
+
+    objectid: str
+    """Unique object ID of group."""
+
+    stitching: bool
+    """Group was acquired as stitched mosaic."""
+
+    stitch_image: str | None
+    """Pre-stitched merged POIR filename or None if not stitched."""
+
+    num_x_areas: int
+    """Number of areas along X axis."""
+
+    num_y_areas: int
+    """Number of areas along Y axis."""
+
+    x_nm: float | None
+    """Region left edge in nanometers."""
+
+    y_nm: float | None
+    """Region top edge in nanometers."""
+
+    width_nm: float | None
+    """Region width in nanometers."""
+
+    height_nm: float | None
+    """Region height in nanometers."""
+
+    areas: tuple[OirArea, ...]
+    """Individual tile or field areas."""
+
+
 class BLOCK(enum.IntEnum):
     """Block types in OIR file."""
 
@@ -2648,16 +3181,19 @@ class METADATA(enum.IntEnum):
     """Frame properties (one entry per acquired plane)."""
 
 
-UID_PATTERN = re.compile(
-    r'(?:l(\d+))?(?:z(\d+))?(?:t(\d+))?(?:_(\d+)_(\d+))?_([0-9a-f-]+)_(\d+)$'
-)
+# suffix: optional _a_b pair, then _uuid_chunk
+UID_SUFFIX_RE = re.compile(r'(?:_(\d+)_(\d+))?_([0-9a-f-]+)_(\d+)$')
 
+# axes: any t/l/z prefix letters with their 1-based index
+UID_AXIS_RE = re.compile(r'([tlz])(\d+)')
 
 FILE_EXTENSIONS = {
     '.oir': 'OIR files',
     '.poir': 'POIR files',
+    '.mpoir': 'MPOIR files',
+    '.omp2info': 'OMP2INFO files',
 }
-"""Supported file extensions of OIR and POIR files."""
+"""Supported file extensions of OIR, POIR, MPOIR, and OMP2INFO files."""
 
 
 def create_output(
@@ -2928,9 +3464,12 @@ def main(argv: list[str] | None = None) -> int:
 
     for fname in files:
         try:
-            if os.path.splitext(fname)[-1].lower() == '.poir':
+            ext = os.path.splitext(fname)[-1].lower()
+            if ext == '.poir':
                 poir_plotted = False
                 with PoirFile(fname) as poir:
+                    print(poir)
+                    print()
                     plot_count = 0
                     for oir in poir.values():
                         plotted = _show_oir(oir, plot=plot_count < 10)
@@ -2938,6 +3477,22 @@ def main(argv: list[str] | None = None) -> int:
                             plot_count += 1
                             poir_plotted = True
                 if poir_plotted:
+                    pyplot.show()
+            elif ext in {'.mpoir', '.omp2info'}:
+                mpoir_plotted = False
+                with MpoirFile(fname) as mpoir:
+                    print(mpoir)
+                    print()
+                    plot_count = 0
+                    for poir in mpoir.values():
+                        print(poir)
+                        print()
+                        for oir in poir.values():
+                            plotted = _show_oir(oir, plot=plot_count < 10)
+                            if plotted:
+                                plot_count += 1
+                                mpoir_plotted = True
+                if mpoir_plotted:
                     pyplot.show()
             else:
                 with OirFile(fname) as oir:
