@@ -11,7 +11,7 @@ FluoView fluorescence microscopy software.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.10.22
+:Version: 2026.12.12
 :DOI: `10.5281/zenodo.18916509 <https://doi.org/10.5281/zenodo.18916509>`_
 
 Quickstart
@@ -34,14 +34,20 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.9, 3.15.1 64-bit
-- `Numpy <https://pypi.org/project/numpy>`_ 2.5.4
-- `Xarray <https://pypi.org/project/xarray>`_ 2026.9.0 (recommended)
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.11, 3.15.3 64-bit
+- `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
+- `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0 (recommended)
 - `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.2 (optional)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.10.15 (optional)
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.12.12 (optional)
 
 Revisions
 ---------
+
+2026.12.12
+
+- Fix T coordinate scale when first timestamp is nonzero (#5).
+- Update shared code.
+- Improve docstrings.
 
 2026.10.22
 
