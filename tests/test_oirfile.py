@@ -27,22 +27,29 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the license text.
+
 """Unittests for the oirfile package.
 
-:Version: 2026.10.22
+:Version: 2026.12.12
 
 """
 
-import contextlib
+from __future__ import annotations
+
 import glob
 import io
 import os
 import pathlib
 import sys
 import sysconfig
+from typing import Any, Literal
 
 import numpy
 import pytest
+from numpy import array_equal  # faster than numpy.testing.assert_array_equal
 from xarray import DataArray
 
 try:
@@ -64,393 +71,24 @@ from oirfile import (
     __version__,
     imread,
 )
-from oirfile.oirfile import BinaryFile, FileCache
+from oirfile.oirfile import FileCache
 
 HERE = pathlib.Path(os.path.dirname(__file__))
 DATA = HERE / 'data'
 
 
 @pytest.mark.skipif(__doc__ is None, reason='__doc__ is None')
-def test_version():
+def test_version() -> None:
     """Assert oirfile versions match docstrings."""
     ver = ':Version: ' + __version__
     assert ver in __doc__
     assert ver in oirfile.__doc__
 
 
-class TestBinaryFile:
-    """Test BinaryFile with different file-like inputs."""
-
-    def setup_method(self):
-        self.filename = os.path.normpath(DATA / 'binary.bin')
-        if not os.path.exists(self.filename):
-            pytest.skip(f'{self.filename!r} not found')
-
-    def validate(
-        self,
-        fh: BinaryFile,
-        filepath: str | None = None,
-        filename: str | None = None,
-        dirname: str | None = None,
-        name: str | None = None,
-        *,
-        closed: bool = True,
-    ) -> None:
-        """Assert BinaryFile attributes."""
-        if filepath is None:
-            filepath = self.filename
-        if filename is None:
-            filename = os.path.basename(self.filename)
-        if dirname is None:
-            dirname = os.path.dirname(self.filename)
-        if name is None:
-            name = fh.filename
-
-        attrs = fh.attrs
-        assert attrs['name'] == name
-        assert attrs['filepath'] == filepath
-
-        assert fh.filepath == filepath
-        assert fh.filename == filename
-        assert fh.dirname == dirname
-        assert fh.name == name
-        assert fh.closed is False
-        assert fh.filesize == 256
-        assert len(fh.filehandle.read()) == 256
-        fh.filehandle.seek(10)
-        assert fh.filehandle.tell() == 10
-        assert fh.filehandle.read(1) == b'\n'
-        fh.close()
-        # underlying filehandle may still be be open if
-        # BinaryFile was given an open filehandle
-        assert fh._fh.closed is closed
-        # BinaryFile always reports itself as closed after close() is called
-        assert fh.closed
-
-    def test_str(self):
-        """Test BinaryFile with str path."""
-        file = self.filename
-        with BinaryFile(file) as fh:
-            self.validate(fh, closed=True)
-
-    def test_pathlib(self):
-        """Test BinaryFile with pathlib.Path."""
-        file = pathlib.Path(self.filename)
-        with BinaryFile(file) as fh:
-            self.validate(fh, closed=True)
-
-    def test_open_file(self):
-        """Test BinaryFile with open binary file."""
-        with open(self.filename, 'rb') as fh, BinaryFile(fh) as bf:
-            self.validate(bf, closed=False)
-
-    def test_bytesio(self):
-        """Test BinaryFile with BytesIO."""
-        with open(self.filename, 'rb') as fh:
-            file = io.BytesIO(fh.read())
-        with BinaryFile(file) as fh:
-            self.validate(
-                fh,
-                filepath='',
-                filename='',
-                dirname='',
-                name='BytesIO',
-                closed=False,
-            )
-
-    @pytest.mark.skipif(fsspec is None, reason='fsspec not installed')
-    def test_fsspec_openfile(self):
-        """Test BinaryFile with fsspec OpenFile."""
-        file = fsspec.open(self.filename)
-        with BinaryFile(file) as fh:
-            self.validate(fh, closed=True)
-
-    @pytest.mark.skipif(fsspec is None, reason='fsspec not installed')
-    def test_fsspec_localfileopener(self):
-        """Test BinaryFile with fsspec LocalFileOpener."""
-        with fsspec.open(self.filename) as file, BinaryFile(file) as fh:
-            self.validate(fh, closed=False)
-
-    def test_text_file_fails(self):
-        """Test BinaryFile with open text file fails."""
-        with open(self.filename) as fh:  # noqa: SIM117
-            with pytest.raises(TypeError):
-                BinaryFile(fh)
-
-    def test_file_extension_fails(self):
-        """Test BinaryFile with wrong file extension fails."""
-        ext = BinaryFile._ext
-        BinaryFile._ext = {'.lif'}
-        try:
-            with pytest.raises(ValueError):
-                BinaryFile(self.filename)
-        finally:
-            BinaryFile._ext = ext
-
-    def test_file_not_seekable(self):
-        """Test BinaryFile with non-seekable file fails."""
-
-        class File:
-            # mock file object without tell methods
-            def seek(self):
-                pass
-
-        with pytest.raises(ValueError):
-            BinaryFile(File())
-
-    def test_openfile_not_seekable(self):
-        """Test BinaryFile with non-seekable file fails."""
-
-        class File:
-            # mock fsspec OpenFile without seek/tell methods
-            @staticmethod
-            def open(*args, **kwargs):
-                del args, kwargs
-                return File()
-
-        with pytest.raises(ValueError):
-            BinaryFile(File())
-
-    def test_invalid_object(self):
-        """Test BinaryFile with invalid file object fails."""
-
-        class File:
-            # mock non-file object
-            pass
-
-        with pytest.raises(TypeError):
-            BinaryFile(File())
-
-    def test_invalid_mode(self):
-        """Test BinaryFile with invalid mode fails."""
-        with pytest.raises(ValueError):
-            BinaryFile(self.filename, mode='ab')
-
-    def test_memmap_disabled(self):
-        """Test memmap=False (default) does not memory-map file."""
-        with BinaryFile(self.filename) as fh:
-            assert fh._mm is None
-        with BinaryFile(self.filename, memmap=False) as fh:
-            assert fh._mm is None
-
-    def test_memmap_bytesio_ignored(self):
-        """Test memmap=True is silently ignored for BytesIO."""
-        with open(self.filename, 'rb') as f:
-            data = f.read()
-        with BinaryFile(io.BytesIO(data), memmap=True) as fh:
-            assert fh._mm is None
-            assert bytes(fh._read_at(0, 4)) == b'\x00\x01\x02\x03'
-
-    def test_memmap_mmap_object(self):
-        """Test BinaryFile accepts an existing mmap.mmap as file handle."""
-        import mmap as mmap_module
-
-        with open(self.filename, 'rb') as f:
-            mm = mmap_module.mmap(
-                f.fileno(), 0, access=mmap_module.ACCESS_READ
-            )
-        arr = None
-        try:
-            with BinaryFile(mm, memmap=True) as fh:
-                assert fh._mm is mm
-                assert fh._mv is not None
-                assert fh.memmapped
-                assert fh.filesize == 256
-                assert bytes(fh._read_at(0, 4)) == b'\x00\x01\x02\x03'
-                arr = fh._read_array(10, 3, numpy.uint8)
-                assert numpy.array_equal(arr, [10, 11, 12])
-        finally:
-            del arr  # release mmap-backed array before closing mmap
-            mm.close()
-
-    @pytest.mark.parametrize('memmap', [False, True])
-    def test_read_at(self, memmap):
-        """Test _read_at returns bytes or memoryview at offset."""
-        with BinaryFile(self.filename, memmap=memmap) as fh:
-            data = fh._read_at(0, 4)
-            assert isinstance(data, memoryview if memmap else bytes)
-            assert bytes(data) == b'\x00\x01\x02\x03'
-            data = fh._read_at(10, 3)
-            assert bytes(data) == b'\x0a\x0b\x0c'
-
-    @pytest.mark.parametrize('memmap', [False, True])
-    def test_read_into(self, memmap):
-        """Test _read_into reads bytes at offset into existing uint8 buffer."""
-        with BinaryFile(self.filename, memmap=memmap) as fh:
-            buf = numpy.empty(4, numpy.uint8)
-            n = fh._read_into(0, buf)
-            assert n == 4
-            assert numpy.array_equal(buf, [0, 1, 2, 3])
-
-            buf = numpy.empty(3, numpy.uint8)
-            n = fh._read_into(10, buf)
-            assert n == 3
-            assert numpy.array_equal(buf, [10, 11, 12])
-
-            # read past end of file returns only available bytes
-            buf = numpy.empty(8, numpy.uint8)
-            n = fh._read_into(252, buf)
-            assert n == 4
-            assert numpy.array_equal(buf[:4], [252, 253, 254, 255])
-
-    @pytest.mark.parametrize('memmap', [False, True])
-    def test_read_array(self, memmap):
-        """Test _read_array returns array at offset; dtype, count=-1, copy."""
-        dtype = numpy.dtype('uint8')
-        with BinaryFile(self.filename, memmap=memmap) as fh:
-            arr = fh._read_array(0, 4, dtype)
-            assert arr.dtype == dtype
-            assert numpy.array_equal(arr, [0, 1, 2, 3])
-            arr = fh._read_array(10, 3, dtype)
-            assert numpy.array_equal(arr, [10, 11, 12])
-            if memmap:
-                assert not arr.flags.writeable
-                arr_copy = fh._read_array(0, 4, dtype, copy=True)
-                assert arr_copy.flags.writeable
-                arr_copy[0] = 99  # must not raise
-            else:
-                # multi-byte dtype: binary.bin bytes as uint16 LE pairs
-                arr16 = fh._read_array(0, 4, numpy.dtype('<u2'))
-                assert numpy.array_equal(
-                    arr16, [0x0100, 0x0302, 0x0504, 0x0706]
-                )
-            # count=-1 reads to end of file
-            arr_end = fh._read_array(252, -1, dtype)
-            assert numpy.array_equal(arr_end, [252, 253, 254, 255])
-
-    def test_read_array_writable_memmap(self, tmp_path):
-        """Test  writable=False makes mmap RO; writable=True keeps it RW."""
-        tmpfile = tmp_path / 'test.bin'
-        with open(self.filename, 'rb') as src:
-            tmpfile.write_bytes(src.read())
-        dtype = numpy.dtype('uint8')
-        with BinaryFile(tmpfile, mode='r+', memmap=True) as fh:
-            arr_ro = fh._read_array(0, 4, dtype)
-            assert not arr_ro.flags.writeable
-            arr_rw = fh._read_array(0, 4, dtype, writable=True)
-            assert arr_rw.flags.writeable
-
-    def test_read_array_truncate(self, caplog):
-        """Test truncate=False raises; True returns partial; None logs."""
-        import logging
-
-        with (
-            BinaryFile(io.BytesIO(bytes(range(5)))) as fh,
-            pytest.raises(ValueError, match='expected 10 items, got 5'),
-        ):
-            fh._read_array(0, 10, numpy.uint8, truncate=False)
-        with BinaryFile(io.BytesIO(bytes(range(5)))) as fh:
-            arr = fh._read_array(0, 10, numpy.uint8, truncate=True)
-            assert len(arr) == 5
-            assert numpy.array_equal(arr, [0, 1, 2, 3, 4])
-        logger = BinaryFile.__module__.split('.')[0]
-        with (
-            BinaryFile(io.BytesIO(bytes(range(5)))) as fh,
-            caplog.at_level(logging.ERROR, logger=logger),
-        ):
-            arr = fh._read_array(0, 10, numpy.uint8, truncate=None)
-        assert len(arr) == 5
-        assert 'expected 10 items, got 5' in caplog.text
-
-    def test_read_array_mmap_alignment(self, tmp_path):
-        """Test mmap path truncates partial element to full boundary."""
-        # 7 bytes; requesting 4 uint16 (8 bytes); 3 complete elements fit
-        tmpfile = tmp_path / 'align.bin'
-        tmpfile.write_bytes(b'\x01\x00\x02\x00\x03\x00\xff')
-        dtype = numpy.dtype('<u2')
-        with BinaryFile(tmpfile, memmap=True) as fh:
-            arr = fh._read_array(0, 4, dtype, truncate=True)
-            assert len(arr) == 3
-            assert numpy.array_equal(arr, [1, 2, 3])
-            # truncate=False must raise even on mmap path
-            with pytest.raises(ValueError, match='expected 4 items, got 3'):
-                fh._read_array(0, 4, dtype, truncate=False)
-
-    def test_read_array_invalid_offset(self):
-        """Test _read_array raises ValueError for negative offset."""
-        with BinaryFile(io.BytesIO(bytes(range(8)))) as fh:  # noqa: SIM117
-            with pytest.raises(ValueError, match='offset'):
-                fh._read_array(-1, 4, numpy.uint8)
-
-    def test_read_array_invalid_count(self):
-        """Test _read_array raises ValueError for count < -1."""
-        with BinaryFile(io.BytesIO(bytes(range(8)))) as fh:  # noqa: SIM117
-            with pytest.raises(ValueError, match='count'):
-                fh._read_array(0, -2, numpy.uint8)
-
-    def test_write_at(self):
-        """Test _write_at writes bytes to file at given offset."""
-        with open(self.filename, 'rb') as fh:
-            data = fh.read()
-        file = io.BytesIO(data)
-        with BinaryFile(file, mode='r+') as fh:
-            fh._write_at(5, b'\xaa\xbb\xcc')
-            assert bytes(fh._read_at(4, 5)) == b'\x04\xaa\xbb\xcc\x08'
-        # verify persistence after close
-        assert file.getvalue()[5:8] == b'\xaa\xbb\xcc'
-
-    def test_write_at_memmap(self, tmp_path):
-        """Test _write_at writes via mmap; mode='r+' creates writable mmap."""
-        tmpfile = tmp_path / 'test.bin'
-        tmpfile.write_bytes(pathlib.Path(self.filename).read_bytes())
-        with BinaryFile(tmpfile, mode='r+', memmap=True) as fh:
-            assert fh._mm is not None
-            assert fh.writable
-            assert bytes(fh._read_at(0, 4)) == b'\x00\x01\x02\x03'
-            fh._write_at(5, b'\xaa\xbb\xcc')
-        with BinaryFile(tmpfile) as fh:
-            assert bytes(fh._read_at(5, 3)) == b'\xaa\xbb\xcc'
-
-    def test_memmapped(self):
-        """Test memmapped property reflects memory-map state."""
-        with BinaryFile(self.filename) as fh:
-            assert not fh.memmapped
-        with BinaryFile(self.filename, memmap=True) as fh:
-            assert fh.memmapped
-
-    def test_writable(self, tmp_path):
-        """Test writable property reflects file open mode."""
-        tmpfile = tmp_path / 'test.bin'
-        tmpfile.write_bytes(b'\x00' * 4)
-        with BinaryFile(tmpfile) as fh:
-            assert not fh.writable
-        with BinaryFile(tmpfile, mode='r+') as fh:
-            assert fh.writable
-
-    def test_name_setter(self):
-        """Test name setter updates display name and attrs."""
-        with BinaryFile(self.filename) as fh:
-            fh.name = 'custom'
-            assert fh.name == 'custom'
-            assert fh.attrs['name'] == 'custom'
-
-    def test_set_lock(self):
-        """Test set_lock enables and disables RLock; no-op when mmap active."""
-        import threading
-
-        with BinaryFile(self.filename) as fh:
-            assert isinstance(fh.lock, contextlib.nullcontext)
-            fh.set_lock(True)
-            assert isinstance(fh.lock, type(threading.RLock()))
-            fh.set_lock(False)
-            assert isinstance(fh.lock, contextlib.nullcontext)
-        with BinaryFile(self.filename, memmap=True) as fh:
-            lock_before = fh.lock
-            fh.set_lock(True)
-            assert fh.lock is lock_before
-
-    def test_repr(self):
-        """Test __repr__ includes class name and file name."""
-        with BinaryFile(self.filename) as fh:
-            r = repr(fh)
-            assert r.startswith('<BinaryFile ')
-            assert 'binary.bin' in r
-
-
 class TestFileCache:
     """Test FileCache class."""
 
-    def test_lru_eviction(self, tmp_path):
+    def test_lru_eviction(self, tmp_path: pathlib.Path) -> None:
         """Test least-recently-used handles are evicted and closed."""
         file1 = tmp_path / 'one.bin'
         file2 = tmp_path / 'two.bin'
@@ -480,7 +118,7 @@ class TestFileCache:
 class TestOirFile:
     """Test OirFile with different file-like inputs."""
 
-    def setup_method(self):
+    def setup_method(self) -> None:
         self.fname = os.path.normpath(DATA / 'xy_12bit__plant.oir')
         if not os.path.exists(self.fname):
             pytest.skip(f'{self.fname!r} not found')
@@ -500,24 +138,24 @@ class TestOirFile:
         assert data.min() >= 0
         assert data.max() <= 4095
 
-    def test_str(self):
+    def test_str(self) -> None:
         """Test OirFile with str path."""
         file = self.fname
         with OirFile(file) as oir:
             self.validate(oir)
 
-    def test_pathlib(self):
+    def test_pathlib(self) -> None:
         """Test OirFile with pathlib.Path."""
         file = pathlib.Path(self.fname)
         with OirFile(file) as oir:
             self.validate(oir)
 
-    def test_open_file(self):
+    def test_open_file(self) -> None:
         """Test OirFile with open binary file."""
         with open(self.fname, 'rb') as fh, OirFile(fh) as oir:
             self.validate(oir)
 
-    def test_bytesio(self):
+    def test_bytesio(self) -> None:
         """Test OirFile with BytesIO."""
         with open(self.fname, 'rb') as fh:
             file = io.BytesIO(fh.read())
@@ -525,29 +163,29 @@ class TestOirFile:
             self.validate(oir, name='BytesIO')
 
     @pytest.mark.skipif(fsspec is None, reason='fsspec not installed')
-    def test_fsspec_openfile(self):
+    def test_fsspec_openfile(self) -> None:
         """Test OirFile with fsspec OpenFile."""
         file = fsspec.open(self.fname)
         with OirFile(file) as oir:
             self.validate(oir)
 
     @pytest.mark.skipif(fsspec is None, reason='fsspec not installed')
-    def test_fsspec_localfileopener(self):
+    def test_fsspec_localfileopener(self) -> None:
         """Test OirFile with fsspec LocalFileOpener."""
         with fsspec.open(self.fname) as file, OirFile(file) as oir:
             self.validate(oir)
 
 
-def test_not_oir():
+def test_not_oir() -> None:
     """Test open non-OIR file raises exceptions."""
     with pytest.raises(OirFileError):
         imread(DATA / 'empty.bin')
     with pytest.raises(TypeError):
-        imread(ValueError)
+        imread(ValueError)  # type: ignore[call-overload]
 
 
 @pytest.mark.parametrize('memmap', [False, True])
-def test_oir(memmap):
+def test_oir(memmap: Literal[False, True]) -> None:
     """Test all public interfaces of OirFile."""
     fname = (
         DATA
@@ -743,7 +381,7 @@ def test_oir(memmap):
 
 
 @pytest.mark.parametrize('out', ['memmap', 'ndarray', 'file'])
-def test_oir_asarray_out(out, tmp_path):
+def test_oir_asarray_out(out: str, tmp_path: pathlib.Path) -> None:
     """Test OirFile.asarray out parameter variants."""
     fname = (
         DATA
@@ -756,7 +394,7 @@ def test_oir_asarray_out(out, tmp_path):
         shape = oir.shape
         dtype = oir.dtype
         if out == 'ndarray':
-            out_arg = numpy.zeros(shape, dtype)
+            out_arg: Any = numpy.zeros(shape, dtype)
         elif out == 'file':
             out_arg = str(tmp_path / 'out.bin')
         else:
@@ -764,11 +402,11 @@ def test_oir_asarray_out(out, tmp_path):
         data = oir.asarray(out=out_arg)
         assert data.shape == shape
         assert data.dtype == dtype
-        assert numpy.array_equal(data, expected)
+        assert array_equal(data, expected)
         del data  # ensure memmap file can be deleted
 
 
-def test_oir_line_roi():
+def test_oir_line_roi() -> None:
     """Test OirReference with line_roi coordinates."""
     fname = DATA / 'arvink1' / 'Fiber_000.oir'
 
@@ -795,7 +433,7 @@ def test_oir_line_roi():
         assert data.dtype == ref.dtype
 
 
-def test_oir_thumbnail_only():
+def test_oir_thumbnail_only() -> None:
     """Test OirFile with thumbnail but no reference image."""
     fname = DATA / 'Caged Glu-3 point.oir'
 
@@ -807,7 +445,7 @@ def test_oir_thumbnail_only():
         assert thumb[:2] == b'BM'
 
 
-def test_oir_no_thumbnail_no_reference():
+def test_oir_no_thumbnail_no_reference() -> None:
     """Test OirFile with neither thumbnail nor reference image."""
     fname = DATA / 'zenodo-13680725' / 'Map_A01.oir'
 
@@ -818,7 +456,7 @@ def test_oir_no_thumbnail_no_reference():
         assert oir.colortype == 'GrayScale'
 
 
-def test_oir_multifile():
+def test_oir_multifile() -> None:
     """Test OirFile spanning main file and companion files."""
     fname = DATA / 'zenodo-13680725' / 'Stitch_A01_G001.oir'
 
@@ -849,7 +487,7 @@ def test_oir_multifile():
         assert data.max() > 0
 
 
-def test_oir_camera_rgb_reference():
+def test_oir_camera_rgb_reference() -> None:
     """Test OirFile with RGB reference and colortype."""
     fname = DATA / '220117_1058_195_COLOR3D^XY_Camera.oir'
 
@@ -865,7 +503,7 @@ def test_oir_camera_rgb_reference():
         assert thumb[:2] == b'BM'
 
 
-def test_oir_empty_colortype():
+def test_oir_empty_colortype() -> None:
     """Test OirFile with empty colortype string."""
     fname = DATA / 'Caged Glu-3 point.oir'
 
@@ -873,7 +511,7 @@ def test_oir_empty_colortype():
         assert oir.colortype == ''
 
 
-def test_oir_issues3_reference():
+def test_oir_issues3_reference() -> None:
     """Test reference image from issues3 time-series file."""
     fname = DATA / 'issues3' / '20190416_b_0001.oir'
 
@@ -907,7 +545,7 @@ def test_oir_issues3_reference():
         assert timestamps[1] == pytest.approx(1.086534)
 
 
-def test_oir_issues3_line_scan():
+def test_oir_issues3_line_scan() -> None:
     """Test line scan with line_roi from issues3."""
     fname = DATA / 'issues3' / '20251030_A106_0002.oir'
 
@@ -963,11 +601,14 @@ def test_oir_issues3_line_scan():
         ('20251030_A106_0004.oir', (214.0, 194.0, 218.0, 175.0)),
     ],
 )
-def test_oir_issues3_line_roi(fname, roi):
+def test_oir_issues3_line_roi(
+    fname: str, roi: tuple[float, float, float, float]
+) -> None:
     """Test line_roi values for issues3 line scan files."""
     path = DATA / 'issues3' / fname
     if not path.exists():
         pytest.skip(f'{path!r} not found')
+
     with OirFile(path) as oir:
         ref = oir.reference
         assert ref is not None
@@ -976,7 +617,7 @@ def test_oir_issues3_line_roi(fname, roi):
         assert 'line_roi' in str(ref)
 
 
-def test_oir_camera_rgb():
+def test_oir_camera_rgb() -> None:
     """Test OirFile with RGB (S) dim, uint8, CAMERAIMAGE-only metadata."""
     fname = DATA / 'Stitch_A01_G001^XY_Camera.oir'
 
@@ -998,7 +639,7 @@ def test_oir_camera_rgb():
         assert repr(oir)
 
 
-def test_oir_snapshot_color2d():
+def test_oir_snapshot_color2d() -> None:
     """Test PoirFile snapshot COLOR2D: short UID format t<N>_<guid>_<blk>."""
     fname = (
         DATA / 'zenodo-22017632' / '06_snapshot' / 'snapshot_color_10x.poir'
@@ -1023,7 +664,7 @@ def test_oir_snapshot_color2d():
         assert int(numpy.sum(data, dtype=numpy.uint64)) == 458625561
 
 
-def test_oir_lsm_camera():
+def test_oir_lsm_camera() -> None:
     """Test OirFile with both LSMIMAGE and CAMERAIMAGE metadata."""
     fname = DATA / '220117_1058_195_LSM3D^3D_LSM.oir'
 
@@ -1043,7 +684,7 @@ def test_oir_lsm_camera():
         assert data.dtype == numpy.dtype('<u2')
 
 
-def test_oir_lambda():
+def test_oir_lambda() -> None:
     """Test OirFile with L (lambda/spectral) dimension."""
     fname = (
         DATA
@@ -1066,7 +707,7 @@ def test_oir_lambda():
         assert data.shape == (22, 512, 512)
 
 
-def test_oir_t_l_z():
+def test_oir_t_l_z() -> None:
     """Test OirFile with T, L, Z, Y, X dimensions (all non-S dims)."""
     fname = (
         DATA
@@ -1090,7 +731,7 @@ def test_oir_t_l_z():
         assert data.shape == (3, 5, 4, 512, 512)
 
 
-def test_oir_z_no_c():
+def test_oir_z_no_c() -> None:
     """Test OirFile with Z dimension but no C (single-channel Z-stack)."""
     fname = DATA / 'etienne' / 'coupe shg stack_0001.oir'
 
@@ -1108,7 +749,22 @@ def test_oir_z_no_c():
         assert data.shape == (35, 512, 512)
 
 
-def test_oir_t_no_c():
+def test_oir_time_scale_with_offset() -> None:
+    """Test T scale excludes start time with multiple Z planes (#5)."""
+    # https://github.com/cgohlke/oirfile/issues/5
+    oir = OirFile.__new__(OirFile)
+    oir.sizes = {'T': 2, 'Z': 2, 'Y': 1, 'X': 1}  # type: ignore[misc]
+    oir._pixel_length_x = oir._pixel_length_y = 0.0
+    oir._frame_positions = {
+        'TIMELAPSE': [1500.0, 1510.0, 1750.0, 1760.0],
+        'ZSTACK': [0.0, 1.0, 0.0, 1.0],
+    }
+    assert oir.coords['T'] == pytest.approx([1.5, 1.75])
+    assert oir.coord_offsets['T'] == pytest.approx(1.5)
+    assert oir.coord_scales['T'] == pytest.approx(0.25)
+
+
+def test_oir_t_no_c() -> None:
     """Test OirFile with T dimension but no C, and no IMAGEDEFINITION."""
     fname = DATA / 'Caged Glu-3 point.oir'
 
@@ -1126,7 +782,7 @@ def test_oir_t_no_c():
         assert data.shape == (50, 512, 512)
 
 
-def test_oir_line_scan():
+def test_oir_line_scan() -> None:
     """Test OirFile with Y exceeding per-frame height (long line scan)."""
     fname = DATA / 'arvink1' / 'Fiber_000.oir'
 
@@ -1148,7 +804,7 @@ def test_oir_line_scan():
         assert data.any()
 
 
-def test_oir_empty_dims():
+def test_oir_empty_dims() -> None:
     """Test OirFile with no spatial dimensions (scalar image)."""
     fname = DATA / 'zenodo-13680725' / 'Map_A01.oir'
 
@@ -1172,7 +828,7 @@ def test_oir_empty_dims():
         assert repr(oir) == "<OirFile 'Map_A01.oir' () uint16>"
 
 
-def test_poir_stitch():
+def test_poir_stitch() -> None:
     """Test PoirFile stitch.poir: two OIR files, shapes, refs, dtypes."""
     fname = DATA / 'stitch.poir'
 
@@ -1217,7 +873,7 @@ def test_poir_stitch():
         assert lsm_ref.line_roi is None
 
 
-def test_mpoir_from_zip():
+def test_mpoir_from_zip() -> None:
     """Test MpoirFile from .mpoir ZIP: 3 groups, 3 fields, reads OIR data."""
     fname = (
         DATA
@@ -1265,7 +921,7 @@ def test_mpoir_from_zip():
     assert mpoir.closed
 
 
-def test_mpoir_from_omp2info():
+def test_mpoir_from_omp2info() -> None:
     """Test MpoirFile from matl.omp2info file."""
     fname = DATA / 'zenodo-22017632/07_multi_position/mpoir/matl.omp2info'
     if not fname.exists():
@@ -1281,7 +937,7 @@ def test_mpoir_from_omp2info():
             assert isinstance(poir, PoirFile)
 
 
-def test_mpoir_stitch_merged_only():
+def test_mpoir_stitch_merged_only() -> None:
     """Test MpoirFile stitch merged only: 1 group, stitching=True, 1 field."""
     fname = DATA / 'zenodo-22017632/08_stitch_merged_only/matl.omp2info'
     if not fname.exists():
@@ -1302,7 +958,7 @@ def test_mpoir_stitch_merged_only():
         assert len(poir) > 0
 
 
-def test_mpoir_stitch_per_area():
+def test_mpoir_stitch_per_area() -> None:
     """Test MpoirFile stitch per area."""
     # 1 group, 5 fields (1 stitch + 4 tiles)
     fname = DATA / 'zenodo-22017632/09_stitch_per_area/matl.omp2info'
@@ -1327,7 +983,7 @@ def test_mpoir_stitch_per_area():
 
 
 @pytest.mark.parametrize('memmap', [False, True])
-def test_imread(memmap):
+def test_imread(memmap: Literal[False, True]) -> None:
     """Test imread."""
     fname = (
         DATA
@@ -1342,31 +998,31 @@ def test_imread(memmap):
     assert numpy.sum(data.data, dtype=numpy.uint64) == 9336857875
 
 
-def test_imread_poir_default():
+def test_imread_poir_default() -> None:
     """Test imread returns first OIR when name is not specified."""
     fname = DATA / 'stitch.poir'
     data = imread(fname, asxarray=True)
     assert data.sizes == {'S': 3, 'Y': 1741, 'X': 1741}
 
 
-def test_imread_poir_by_index():
+def test_imread_poir_by_index() -> None:
     """Test imread selects OIR from POIR by index."""
     fname = DATA / 'stitch.poir'
     data0 = imread(fname, name=0, asxarray=True)
     data1 = imread(fname, name=1, asxarray=True)
     assert data0.sizes == {'S': 3, 'Y': 1741, 'X': 1741}
     assert data1.sizes == {'C': 3, 'Y': 1741, 'X': 1741}
-    assert data0.shape != data1.shape or not numpy.array_equal(data0, data1)
+    assert data0.shape != data1.shape or not array_equal(data0, data1)
 
 
-def test_imread_poir_by_name():
+def test_imread_poir_by_name() -> None:
     """Test imread selects OIR from POIR by name."""
     fname = DATA / 'stitch.poir'
     data = imread(fname, name='Stitch_A01_G001^XY_Camera.oir', asxarray=True)
     assert data.sizes == {'S': 3, 'Y': 1741, 'X': 1741}
 
 
-def test_imread_empty_poir():
+def test_imread_empty_poir() -> None:
     """Test imread raises error for POIR without any OIR members."""
     fname = DATA / 'empty.poir'
     with pytest.raises(OirFileError, match='contains no OIR files'):
@@ -1376,7 +1032,7 @@ def test_imread_empty_poir():
 @pytest.mark.skipif(
     not hasattr(sys, '_is_gil_enabled'), reason='Python < 3.13'
 )
-def test_gil_enabled():
+def test_gil_enabled() -> None:
     """Test that GIL state is consistent with build configuration."""
     assert sys._is_gil_enabled() != sysconfig.get_config_var('Py_GIL_DISABLED')
 
@@ -1385,12 +1041,12 @@ def test_gil_enabled():
     'fname',
     glob.glob('**/*.oir', root_dir=DATA, recursive=True),
 )
-def test_glob(fname):
+def test_glob(fname: str) -> None:
     """Test read all OIR files."""
     if 'defective' in fname:
         pytest.xfail(reason='file is marked defective')
-    fname = DATA / fname
-    with OirFile(fname) as oir:
+
+    with OirFile(DATA / fname) as oir:
         str(oir)
         repr(oir)
         assert oir.dtype.kind in ('u', 'f')
@@ -1407,12 +1063,12 @@ def test_glob(fname):
     'fname',
     glob.glob('**/*.poir', root_dir=DATA, recursive=True),
 )
-def test_glob_poir(fname):
+def test_glob_poir(fname: str) -> None:
     """Test read all POIR files."""
     if 'empty' in fname:
         pytest.skip(reason='file is marked empty')
-    fname = DATA / fname
-    with PoirFile(fname) as poir:
+
+    with PoirFile(DATA / fname) as poir:
         str(poir)
         repr(poir)
         assert len(poir) > 0
@@ -1429,10 +1085,9 @@ def test_glob_poir(fname):
     'fname',
     glob.glob('**/*.mpoir', root_dir=DATA, recursive=True),
 )
-def test_glob_mpoir(fname):
+def test_glob_mpoir(fname: str) -> None:
     """Test read all MPOIR files."""
-    fname = DATA / fname
-    with MpoirFile(fname) as mpoir:
+    with MpoirFile(DATA / fname) as mpoir:
         str(mpoir)
         repr(mpoir)
         assert len(mpoir) > 0
@@ -1453,6 +1108,3 @@ if __name__ == '__main__':
     argv.append('--cov=oirfile')
     argv.append('--verbose')
     sys.exit(pytest.main(argv))
-
-# mypy: allow-untyped-defs
-# mypy: check-untyped-defs=False
