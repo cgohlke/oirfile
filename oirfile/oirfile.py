@@ -29,6 +29,10 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the license text.
+
 """Read Olympus/Evident OIR, POIR, and MPOIR files.
 
 Oirfile is a Python library to read images and metadata from OIR (Olympus
@@ -38,7 +42,7 @@ FluoView fluorescence microscopy software.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.10.22
+:Version: 2026.12.12
 :DOI: `10.5281/zenodo.18916509 <https://doi.org/10.5281/zenodo.18916509>`_
 
 Quickstart
@@ -61,14 +65,20 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.9, 3.15.1 64-bit
-- `Numpy <https://pypi.org/project/numpy>`_ 2.5.4
-- `Xarray <https://pypi.org/project/xarray>`_ 2026.9.0 (recommended)
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.11, 3.15.3 64-bit
+- `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
+- `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0 (recommended)
 - `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.2 (optional)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.10.15 (optional)
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.12.12 (optional)
 
 Revisions
 ---------
+
+2026.12.12
+
+- Fix T coordinate scale when first timestamp is nonzero (#5).
+- Update shared code.
+- Improve docstrings.
 
 2026.10.22
 
@@ -182,7 +192,7 @@ View the image and metadata in an OIR file from the console::
 
 from __future__ import annotations
 
-__version__ = '2026.10.22'
+__version__ = '2026.12.12'
 
 __all__ = [
     'FILE_EXTENSIONS',
@@ -195,6 +205,7 @@ __all__ = [
     'OirGroup',
     'OirReference',
     'OirScanner',
+    'OutputType',
     'PoirFile',
     '__version__',
     'imread',
@@ -226,12 +237,12 @@ if TYPE_CHECKING:
     from types import TracebackType
     from typing import IO, Any, Literal, Self
 
-    from numpy.typing import DTypeLike, NDArray
+    from numpy.typing import ArrayLike, DTypeLike, NDArray
     from xarray import DataArray
 
 import numpy
 
-type OutputType = str | IO[bytes] | NDArray[Any] | None
+type OutputType = str | os.PathLike[Any] | IO[bytes] | NDArray[Any] | None
 
 
 @overload
@@ -273,14 +284,14 @@ def imread(
     asxarray: bool = False,
     out: OutputType = None,
 ) -> NDArray[Any] | DataArray:
-    """Return image from OIR or POIR file.
+    """Return image from OIR or POIR file as array.
 
     Parameters:
         file:
             Name of OIR or POIR file or seekable binary stream.
         name:
             Select OIR file from POIR archive by name (str) or index (int).
-            If ``None``, return the first OIR file in the archive.
+            By default, return the first OIR file in the archive.
             Ignored for OIR files.
         memmap:
             Map file into memory.
@@ -292,18 +303,20 @@ def imread(
         squeeze:
             Remove acquired dimensions of length one from image.
         asxarray:
-            Return image data as xarray.DataArray instead of numpy.ndarray.
+            Return image as xarray DataArray instead of NumPy array.
         out:
-            Output destination for image data.
-            Passed to :py:meth:`OirFile.asarray`.
+            Destination for image data.
+            By default, create a new NumPy array.
+            To write into an existing array, pass a writable, initialized
+            NumPy array of compatible shape and dtype.
+            Other options are described in :py:func:`create_output`.
 
     Returns:
-        :
-            Image data as numpy array or xarray DataArray.
+        Image data.
 
     """
     # detect POIR by extension (path) or ZIP magic bytes (stream)
-    if isinstance(file, (str, os.PathLike)):
+    if isinstance(file, str | os.PathLike):
         is_poir = os.path.splitext(file)[-1].lower() == '.poir'
     elif hasattr(file, 'read') and hasattr(file, 'seek'):
         try:
@@ -327,8 +340,8 @@ def imread(
                 raise OirFileError(msg)
             if name is None:
                 oir = next(iter(pf.values()))
-            elif isinstance(name, int):
-                oir = pf[list(pf)[name]]
+            elif isinstance(name, int | numpy.integer):
+                oir = pf[list(pf)[int(name)]]
             else:
                 oir = pf[name]
             return oir.asxarray(out=out) if asxarray else oir.asarray(out=out)
@@ -346,17 +359,28 @@ class OirFileError(ValueError):
 class BinaryFile:
     """Binary file.
 
+    :Version: 2026.12.4
+
     Parameters:
         file:
-            File name or seekable binary stream.
+            File name, seekable binary stream, fsspec OpenFile, or mmap.
         mode:
             File open mode if ``file`` is a file name.
-            If not specified, defaults to ``'r'``. Files are always opened
-            in binary mode.
+            By default, open file for reading.
+            Files are always opened in binary mode.
+            Ignored for streams and other file objects.
         memmap:
             Map file into memory.
             Ignored if memory mapping is not available or if the stream does
             not support it.
+            ``mmap.mmap`` objects are always accessed directly.
+
+    Raises:
+        TypeError:
+            File is a text stream, or an unsupported type.
+        ValueError:
+            Invalid file name, extension, mode, or stream.
+            File stream is not seekable.
 
     Notes:
         Memory mapping can improve random-access read performance on large
@@ -364,12 +388,11 @@ class BinaryFile:
         overhead and data copying.
         For sequential one-pass reads, regular buffered I/O may be faster.
 
-    Raises:
-        TypeError:
-            File is a text stream, or an unsupported type.
-        ValueError:
-            Invalid file name, extension, or stream.
-            File stream is not seekable.
+        File access is not thread-safe unless the file is memory-mapped
+        or ``set_lock(True)`` was called.
+
+        This class is shared (inlined) among many modules, for example,
+        czifile, liffile, sdtfile, oirfile, obffile, ptufile, and fbdfile.
 
     """
 
@@ -386,7 +409,7 @@ class BinaryFile:
 
     def __init__(
         self,
-        file: str | os.PathLike[str] | IO[bytes],
+        file: str | os.PathLike[str] | IO[bytes] | mmap.mmap,
         /,
         *,
         mode: Literal['r', 'r+'] | None = None,
@@ -402,7 +425,7 @@ class BinaryFile:
         self._memmap = bool(memmap)
         self._lock = contextlib.nullcontext()
 
-        if isinstance(file, (str, os.PathLike)):
+        if isinstance(file, str | os.PathLike):
             ext = os.path.splitext(file)[-1].lower()
             if self._ext and ext not in self._ext:
                 msg = f'invalid file extension: {ext!r} not in {self._ext!r}'
@@ -428,58 +451,85 @@ class BinaryFile:
                 )
                 raise TypeError(msg)
 
-            self._fh = file
-            try:
-                self._fh.tell()
-            except Exception as exc:
+            self._fh = file  # type: ignore[assignment]
+            if not self._is_seekable(self._fh):
                 msg = f'{file=!r} is not seekable'
-                raise ValueError(msg) from exc
-            if hasattr(file, 'path'):
-                self._path = os.path.abspath(file.path)
-            elif hasattr(file, 'name'):
-                self._path = os.path.abspath(file.name)
+                raise ValueError(msg)
+            self._path = self._file_path(file)
 
         elif hasattr(file, 'open'):
             # fsspec OpenFile
             self._fh = file.open()
             self._close = True
-            try:
-                self._fh.tell()
-            except Exception as exc:
+            fh: object = self._fh
+            if isinstance(fh, io.TextIOBase):
+                with contextlib.suppress(Exception):
+                    fh.close()
+                msg = f'{file=!r} is not open in binary mode'
+                raise TypeError(msg)
+            if not self._is_seekable(self._fh):
                 with contextlib.suppress(Exception):
                     self._fh.close()
                 msg = f'{file=!r} is not seekable'
-                raise ValueError(msg) from exc
-            if hasattr(file, 'path'):
-                self._path = os.path.abspath(file.path)
+                raise ValueError(msg)
+            self._path = self._file_path(file)
 
         else:
             msg = f'cannot handle {type(file)=}'
             raise TypeError(msg)
 
-        if hasattr(file, 'name') and file.name:
-            self._name = os.path.basename(file.name)
+        name = getattr(file, 'name', None)
+        if isinstance(name, str | os.PathLike) and os.fspath(name):
+            self._name = os.path.basename(name)
         elif self._path:
             self._name = os.path.basename(self._path)
         else:
             self._name = type(file).__name__
 
-        if memmap:
-            _fh: Any = self._fh
-            if isinstance(_fh, mmap.mmap):
-                self._mm = _fh
+        _fh: Any = self._fh
+        if isinstance(_fh, mmap.mmap):
+            # mmap objects lack readinto and writable
+            self._mm = _fh
+            self._mv = memoryview(self._mm)
+        elif memmap:
+            try:
+                access = (
+                    mmap.ACCESS_WRITE
+                    if self._fh.writable()
+                    else mmap.ACCESS_READ
+                )
+                self._mm = mmap.mmap(self._fh.fileno(), 0, access=access)
                 self._mv = memoryview(self._mm)
-            else:
-                try:
-                    access = (
-                        mmap.ACCESS_WRITE
-                        if self._fh.writable()
-                        else mmap.ACCESS_READ
-                    )
-                    self._mm = mmap.mmap(self._fh.fileno(), 0, access=access)
-                    self._mv = memoryview(self._mm)
-                except OSError:
-                    pass
+            except (OSError, ValueError, AttributeError):
+                # empty file or stream without file descriptor
+                pass
+
+    @staticmethod
+    def _is_seekable(fh: Any, /) -> bool:
+        """Return whether file handle supports random access."""
+        try:
+            fh.tell()
+            # e.g. fsspec HTTPStreamFile for servers without range requests
+            seekable = getattr(fh, 'seekable', None)
+            return seekable is None or bool(seekable())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _file_path(file: Any, /) -> str:
+        """Return path of file object, absolute if on local file system."""
+        path = getattr(file, 'path', None)
+        if isinstance(path, str) and path:
+            protocol = getattr(getattr(file, 'fs', None), 'protocol', 'file')
+            if isinstance(protocol, str):
+                protocol = (protocol,)
+            if 'file' in protocol or 'local' in protocol:
+                return os.path.abspath(path)
+            return path
+        name = getattr(file, 'name', None)
+        if isinstance(name, str | os.PathLike) and os.fspath(name):
+            return os.path.abspath(name)
+        return ''
 
     @property
     def filehandle(self) -> IO[bytes]:
@@ -498,7 +548,7 @@ class BinaryFile:
 
     @property
     def dirname(self) -> str:
-        """Directory containing file, or empty string if no path available."""
+        """Directory of file, or empty string if no path is available."""
         return os.path.dirname(self._path)
 
     @property
@@ -512,7 +562,7 @@ class BinaryFile:
 
     @property
     def attrs(self) -> dict[str, Any]:
-        """Selected metadata as dict."""
+        """Selected metadata."""
         return {'name': self.name, 'filepath': self.filepath}
 
     @property
@@ -525,8 +575,9 @@ class BinaryFile:
 
         Parameters:
             enabled:
-                If true, use a threading.RLock, else a no-op lock.
+                If ``True``, use ``threading.RLock``, else use no-op lock.
                 Has no effect when memory-mapped I/O is active.
+                Do not call while other threads access the file.
 
         """
         if self._mm is not None:
@@ -539,17 +590,29 @@ class BinaryFile:
         """Write bytes to file at given offset.
 
         Parameters:
-            offset: Byte offset from start of file.
-            data: Data to write.
+            offset:
+                Byte offset from start of file.
+            data:
+                Data to write.
 
         """
-        if self._mm is not None and self.writable:
-            # writable mmap: direct slice write, no cursor movement
-            self._mm[offset : offset + len(data)] = data
+        mv = self._mv
+        if mv is not None and not mv.readonly:
+            # slicing would silently write at negative or clipped offsets
+            end = offset + len(data)
+            if offset < 0 or end > len(mv):
+                msg = (
+                    f'cannot write {len(data)} bytes at {offset=} past end '
+                    f'of memory-mapped file of size {len(mv)}'
+                )
+                raise ValueError(msg)
+            mv[offset:end] = data
         else:
+            # regular streams reject negative offsets
             with self._lock:
                 self._fh.seek(offset)
                 self._fh.write(data)
+            self.__dict__.pop('filesize', None)
 
     def _read_at(self, offset: int, size: int, /) -> bytes | memoryview:
         """Read bytes from file at given offset.
@@ -559,13 +622,24 @@ class BinaryFile:
         the memory map (and associated file resources/lock) alive.
 
         Parameters:
-            offset: Byte offset from start of file.
-            size: Number of bytes to read.
+            offset:
+                Byte offset from start of file.
+            size:
+                Number of bytes to read. If ``-1``, read to end of file.
 
         """
+        # hot path for small reads; regular streams reject bad arguments
         mv = self._mv
         if mv is not None:
+            if offset < 0 or size < 0:
+                # slicing would silently misread; size=-1 reads to end
+                if offset < 0 or size < -1:
+                    msg = f'{offset=} < 0 or {size=} < -1'
+                    raise ValueError(msg)
+                return mv[offset:]
             return mv[offset : offset + size]
+        # do not allocate more than available for corrupted sizes
+        # size = min(size, max(0, self.filesize - offset))
         fh = self._fh
         with self._lock:
             fh.seek(offset)
@@ -575,16 +649,25 @@ class BinaryFile:
         """Read bytes from file at given offset into existing buffer.
 
         Parameters:
-            offset: Byte offset from start of file.
-            buffer: Flat, writable uint8 numpy array to read into.
+            offset:
+                Byte offset from start of file.
+            buffer:
+                Flat, writable NumPy array.
 
         Returns:
             Number of bytes read.
 
         """
+        # hot path for bulk reads shared by many modules: keep it minimal.
+        # Buffered streams fill the buffer in one readinto call until EOF;
+        # do not add short-read loops or typed-buffer handling here.
         nbytes = len(buffer)
         mv = self._mv
         if mv is not None:
+            if offset < 0:
+                # slicing would silently index from the end of the map
+                msg = f'{offset=} < 0'
+                raise ValueError(msg)
             n = min(nbytes, max(0, len(mv) - offset))
             buffer[:n] = numpy.frombuffer(mv[offset : offset + n], numpy.uint8)
             return n
@@ -594,9 +677,10 @@ class BinaryFile:
             fh.seek(offset)
             try:
                 return fh.readinto(buffer)  # type: ignore[attr-defined, no-any-return]
-            except (AttributeError, OSError):
+            except (AttributeError, io.UnsupportedOperation):
+                # stream without readinto; do not swallow real I/O errors
                 data = fh.read(nbytes)
-                buffer[:] = numpy.frombuffer(data, numpy.uint8)
+                buffer[: len(data)] = numpy.frombuffer(data, numpy.uint8)
                 return len(data)
 
     def _read_array(
@@ -609,11 +693,12 @@ class BinaryFile:
         writable: bool = False,
         truncate: bool | None = False,
     ) -> NDArray[Any]:
-        """Read numpy array from file at given offset.
+        """Read NumPy array from file at given offset.
 
         For memory-mapped files, returned data are exposed directly as a
-        NumPy array view of the mapping (zero copy). Keeping that array alive
-        may keep the memory map (and associated file resources/lock) alive.
+        NumPy array view of the mapping (zero copy).
+        Keeping that array alive may keep the memory map (and associated file
+        resources/lock) alive.
 
         Parameters:
             offset:
@@ -623,49 +708,58 @@ class BinaryFile:
             dtype:
                 Array element type.
             copy:
-                If true, always return a detached copy in main memory.
+                Always return detached copy in main memory.
                 For memory-mapped files, bypass the direct-view fast path.
             writable:
                 By default, return read-only array from memory-mapped file.
                 Prevents accidental modification of underlying writable file.
+                Arrays from read-only memory maps are always read-only.
                 Has no effect for non-memory-mapped files (always writable).
             truncate:
                 Allow partial reads of array.
-                If None, log error on partial read.
+                If ``None``, log error on partial read.
+                If ``False``, raise ValueError on partial read.
 
         """
         dtype = numpy.dtype(dtype)
         itemsize = dtype.itemsize
-        if offset < 0:
-            msg = f'{offset=} < 0'
-            raise ValueError(msg)
-        if count < -1:
-            msg = f'{count=} < -1'
-            raise ValueError(msg)
 
         mv = self._mv
         if mv is not None:
+            if offset < 0 or count < -1:
+                # slicing would silently misread, regular streams raise
+                msg = f'{offset=} < 0 or {count=} < -1'
+                raise ValueError(msg)
             if count == -1:
                 count = max(0, (len(mv) - offset) // itemsize)
             nbytes = count * itemsize
             size = min(nbytes, max(0, len(mv) - offset))
             n = size - size % itemsize
-            array = numpy.frombuffer(
-                mv[offset : offset + n],
-                dtype,
-            )
             if copy:
-                array = array.copy()
-            elif not writable and array.flags.writeable:
-                array.flags.writeable = False
+                # ndarray.copy is slow for structured dtypes
+                array = numpy.frombuffer(
+                    bytearray(mv[offset : offset + n]), dtype
+                )
+            else:
+                array = numpy.frombuffer(mv[offset : offset + n], dtype)
+                if not writable and array.flags.writeable:
+                    array.flags.writeable = False
         elif count > -1:
+            # read directly, routing through _read_into adds per-call overhead
             fh = self._fh
             nbytes = count * itemsize
+            # do not allocate more than available for corrupted sizes
+            # available = max(0, (self.filesize - offset) // itemsize)
+            # array = numpy.empty(min(count, available), dtype)
             array = numpy.empty(count, dtype)
             with self._lock:
                 fh.seek(offset)
-                n = fh.readinto(array.data)  # type: ignore[attr-defined]
+                # array.data builds slow temporary format for structured dtypes
+                n = fh.readinto(array)  # type: ignore[attr-defined]
         else:
+            if count < -1:
+                msg = f'{count=} < -1'
+                raise ValueError(msg)
             fh = self._fh
             with self._lock:
                 fh.seek(0, os.SEEK_END)
@@ -674,7 +768,7 @@ class BinaryFile:
                 nbytes = count * itemsize
                 array = numpy.empty(count, dtype)
                 fh.seek(offset)
-                n = fh.readinto(array.data)  # type: ignore[attr-defined]
+                n = fh.readinto(array)  # type: ignore[attr-defined]
 
         if n != nbytes:
             array = array[: n // itemsize]
@@ -692,10 +786,12 @@ class BinaryFile:
         if self._mm is not None:
             return len(self._mm)
         fh = self._fh
-        try:
-            return os.fstat(fh.fileno()).st_size
-        except (AttributeError, io.UnsupportedOperation, OSError):
-            pass
+        if not fh.writable():
+            # fstat does not see unflushed writes
+            try:
+                return os.fstat(fh.fileno()).st_size
+            except (AttributeError, io.UnsupportedOperation, OSError):
+                pass
         with self._lock:
             pos = fh.tell()
             fh.seek(0, os.SEEK_END)
@@ -706,6 +802,8 @@ class BinaryFile:
     @property
     def writable(self) -> bool:
         """File is open for writing."""
+        if self._mv is not None:
+            return not self._mv.readonly
         return self._fh.writable()
 
     @property
@@ -740,6 +838,7 @@ class BinaryFile:
     ) -> None:
         self.close()
 
+    @override
     def __repr__(self) -> str:
         return f'<{self.__class__.__name__} {self._name!r}>'
 
@@ -782,10 +881,11 @@ class FileCache:
 class OirFile(BinaryFile):
     """OIR file.
 
-    ``OirFile`` instances are not thread-safe. All attributes are read-only.
+    OirFile instances are not thread-safe. Attributes are read-only unless
+    the corresponding property defines a setter.
 
-    ``OirFile`` instances must be closed with :py:meth:`OirFile.close`,
-    which is automatically called when using the 'with' context manager.
+    OirFile instances must be closed with :py:meth:`OirFile.close`,
+    which is automatically called when using the ``with`` context manager.
 
     OIR files contain one image. Dimensions are ordered
     ``T, L, Z, C/S, Y, X`` (slowest to fastest varying).
@@ -798,7 +898,7 @@ class OirFile(BinaryFile):
     - ``C``: fluorescence channel (one per acquisition channel).
       Coordinate values are channel display names.
     - ``S``: sample (RGB color component, planar). Present instead of ``C``
-      when ``colortype`` is ``'RGB'``.
+      when :py:attr:`OirFile.colortype` is ``'RGB'``.
       Coordinate values are channel display names.
     - ``Y``: image row. Coordinates in native units (pixel pitch * index).
     - ``X``: image column. Coordinates in native units (pixel pitch * index).
@@ -812,8 +912,9 @@ class OirFile(BinaryFile):
             File name or seekable binary stream.
         mode:
             File open mode if ``file`` is a file name.
-            If not specified, defaults to ``'r'``. Files are always opened
-            in binary mode.
+            By default, open file for reading.
+            Files are always opened in binary mode.
+            Ignored for streams and other file objects.
         multifile:
             Read OIR files split across companion files.
             Ignored for POIR archives.
@@ -825,7 +926,8 @@ class OirFile(BinaryFile):
             Also remove acquired dimensions of length one from images.
 
     Raises:
-        OirFileError: File is not in OIR or is corrupted.
+        OirFileError:
+            File is not an OIR file or is corrupted.
 
     """
 
@@ -853,7 +955,6 @@ class OirFile(BinaryFile):
     _pixel_length_y: float
     _xml_metadata: dict[METADATA, list[str]]
 
-    @override
     def __init__(
         self,
         file: str | os.PathLike[Any] | IO[bytes],
@@ -881,11 +982,11 @@ class OirFile(BinaryFile):
             raise
         except Exception as exc:
             self.close()
-            raise OirFileError('invalid OIR file') from exc
+            msg = 'invalid OIR file'
+            raise OirFileError(msg) from exc
 
     def _parse(self) -> None:
         """Parse OIR file header, block index, and metadata."""
-        # header
         header = self._read_at(0, 96)
         if len(header) < 48:
             msg = f'not an OIR file, invalid {header=!r}'
@@ -907,7 +1008,7 @@ class OirFile(BinaryFile):
         actual_size = self.filesize
         if declared_size > actual_size:
             # TODO: test this with truncated OIR file
-            logger().warning(
+            logger().error(
                 '%r appears truncated: declared %d, actual %d bytes',
                 self._name,
                 declared_size,
@@ -930,7 +1031,7 @@ class OirFile(BinaryFile):
         ):
             # TODO: obtain OIR file with bad index for testing
             # 0xFFFFFFFF marker and offset 96 are empirically observed
-            logger().warning(
+            logger().error(
                 '%r has bad block index, recovering by chain walk',
                 self._name,
             )
@@ -1054,22 +1155,15 @@ class OirFile(BinaryFile):
             else:
                 i += 1
 
-        # parse frame properties
         self._parse_frame_properties(frame_props_list)
 
-        # store raw frame properties XML for user access
         if frame_props_list:
             xml_metadata[METADATA.FRAMEPROPERTIES] = frame_props_list
 
-        # parse lsmimage metadata
         self._xml_metadata = xml_metadata
         self._parse_lsmimage()
         self._parse_cameraimage()
-
-        # build pixel map from UIDs
         self._parse_uids(uid_pixel_pairs)
-
-        # extract per-frame coordinates
         self._parse_frame_coords(frame_props_list)
 
     def _load_companion_files(self) -> None:
@@ -1145,10 +1239,10 @@ class OirFile(BinaryFile):
             path:
                 Absolute path to companion OIR file.
             file_index:
-                File index (one-based) used to tag pixel block locations.
+                One-based file index used to tag pixel block locations.
 
         Returns:
-            Tuple of (uid_pixel_pairs, frame_props).
+            UID/pixel pairs and frame property XML strings.
 
         """
         uid_pixel_pairs: list[tuple[str, int, int, int]] = []
@@ -1157,7 +1251,7 @@ class OirFile(BinaryFile):
             with BinaryFile(path, memmap=self.memmapped) as bf:
                 header = bf._read_at(0, 96)
                 if len(header) < 48 or header[:16] != b'OLYMPUSRAWFORMAT':
-                    logger().warning(
+                    logger().error(
                         'companion %r is not a valid OIR file', path
                     )
                     return [], []
@@ -1165,13 +1259,13 @@ class OirFile(BinaryFile):
                     '<QQ', header, 32
                 )
                 if bf.filesize < declared_size:
-                    logger().warning('companion %r appears truncated', path)
+                    logger().error('companion %r appears truncated', path)
                 index_data = bf._read_at(index_pos, declared_size - index_pos)
                 if (
                     len(index_data) < 4
                     or struct.unpack_from('<I', index_data)[0] != 0xFFFFFFFF
                 ):
-                    logger().warning(
+                    logger().error(
                         'companion %r has bad block index, '
                         'recovering by chain walk',
                         path,
@@ -1236,7 +1330,7 @@ class OirFile(BinaryFile):
         except FileNotFoundError:
             raise
         except (OSError, struct.error) as exc:
-            logger().warning('cannot read companion %r: %s', path, exc)
+            logger().error('cannot read companion %r: %s', path, exc)
         return uid_pixel_pairs, frame_props
 
     def _parse_frame_properties(self, frame_props: list[str], /) -> None:
@@ -1505,9 +1599,6 @@ class OirFile(BinaryFile):
                 (file_index, pixel_offset, pixel_length)
             )
 
-        # sort blocks within each plane by original order
-        # (they are already in order from the block index)
-
     def _parse_frame_coords(self, frame_props: list[str], /) -> None:
         """Extract per-frame axis positions from FrameProperties blocks."""
         self._frame_positions = {}
@@ -1696,7 +1787,7 @@ class OirFile(BinaryFile):
 
     @cached_property
     def timestamps(self) -> NDArray[Any] | None:
-        """Return timestamps of TZ frames in seconds."""
+        """Timestamps of TZ frames in seconds, if any."""
         timestamps = self._frame_positions.get('TIMELAPSE')
         if timestamps is None:
             return None
@@ -1720,7 +1811,7 @@ class OirFile(BinaryFile):
 
     @cached_property
     def scanner(self) -> OirScanner | None:
-        """Scanner properties."""
+        """Scanner properties, if any."""
         xmls = self._xml_metadata.get(METADATA.LSMIMAGE)
         xml = xmls[0] if xmls else None
         if xml is None:
@@ -1815,8 +1906,8 @@ class OirFile(BinaryFile):
         if 'Z' in sizes:
             positions = self._frame_positions.get('ZSTACK')
             if positions and len(set(positions)) >= sizes['Z']:
-                # Same deduplication as T: each Z position is recorded once
-                # per channel, so collapse repeats before sorting.
+                # each Z position is recorded once per channel,
+                # so collapse repeats before sorting
                 z_coords = sorted(set(positions))
                 coords['Z'] = numpy.array(z_coords[: sizes['Z']])
             else:
@@ -1936,7 +2027,7 @@ class OirFile(BinaryFile):
             nframes = sizes.get('L', 1) * sizes.get('Z', 1)
             positions = self._frame_positions.get('TIMELAPSE')
             if positions and len(positions) == nframes * sizes['T']:
-                scales['T'] = float(positions[nframes]) / 1000.0
+                scales['T'] = float(positions[nframes] - positions[0]) / 1000.0
             else:
                 info = self._axis_info.get('TIMELAPSE', {})
                 step = info.get('step', 1.0)
@@ -1972,7 +2063,7 @@ class OirFile(BinaryFile):
 
     @cached_property
     def reference(self) -> OirReference | None:
-        """Reference image, or None if not present.
+        """Reference image, if any.
 
         Reference images are full-field overview images stored alongside
         certain acquisition modes like line scans.
@@ -2032,7 +2123,7 @@ class OirFile(BinaryFile):
 
     @cached_property
     def thumbnail(self) -> bytes | None:
-        """Thumbnail image as BMP bytes, or None if not present.
+        """Thumbnail image as BMP bytes, if any.
 
         Returns raw Windows BMP file bytes that can be written to a ``.bmp``
         file or decoded with an image library.
@@ -2052,7 +2143,6 @@ class OirFile(BinaryFile):
         for _, _, _, chan in self._pixel_map:
             chan_ids.add(chan)
 
-        # sort by channel order from metadata
         ordered = []
         for ch in self._channels:
             if ch.id in chan_ids:
@@ -2065,7 +2155,7 @@ class OirFile(BinaryFile):
     @override
     @cached_property
     def attrs(self) -> dict[str, Any]:
-        """Image metadata as dict."""
+        """Image metadata."""
         attrs: dict[str, Any] = {
             'filepath': self._path,
             'bitspersample': self.bitspersample,
@@ -2088,20 +2178,21 @@ class OirFile(BinaryFile):
 
     @cached_property
     def xml_metadata(self) -> types.MappingProxyType[METADATA, list[str]]:
-        """Metadata XML strings keyed by :py:class:`METADATA` type.
+        """Metadata XML strings keyed by metadata block type.
 
-        The mapping maps :py:class:`METADATA` integer keys to lists of raw XML
-        strings for each metadata block type present in the file.
-        Most types have one entry. ``METADATA.LUT`` and
-        ``METADATA.CAMERAIMAGE`` may have multiple (one per channel).
-        ``METADATA.FRAMEPROPERTIES`` has one entry per acquired plane.
+        Maps :py:class:`METADATA` keys to lists of raw XML strings for
+        each metadata block type present in the file.
+        Most types have one entry.
+        :py:attr:`METADATA.LUT` and :py:attr:`METADATA.CAMERAIMAGE`
+        may have multiple (one per channel).
+        :py:attr:`METADATA.FRAMEPROPERTIES` has one entry per acquired plane.
 
         """
         return types.MappingProxyType(self._xml_metadata)
 
     @cached_property
     def datetime(self) -> str | None:
-        """Image creation date and time string, or None if absent."""
+        """Image creation date and time string, if any."""
         xmls = self._xml_metadata.get(METADATA.LSMIMAGE)
         if not xmls:
             return None
@@ -2130,17 +2221,14 @@ class OirFile(BinaryFile):
 
         Parameters:
             out:
-                Output destination for image data.
-                If ``None``, create a new NumPy array in main memory.
-                If ``'memmap'``, create a memory-mapped array in a
-                temporary file.
-                If a ``numpy.ndarray``, a writable, initialized array
-                of :py:attr:`shape` and :py:attr:`dtype`.
-                If a ``file name`` or ``open file``, create a
-                memory-mapped array in the specified file.
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
 
         Returns:
-            NumPy array containing image data.
+            Image data.
 
         """
         sizes = self.sizes
@@ -2206,7 +2294,7 @@ class OirFile(BinaryFile):
             if len(plane_data) > 0:
                 # detect and pad incomplete planes
                 if len(plane_data) < expected:
-                    logger().warning(
+                    logger().error(
                         'incomplete plane at (t=%d, l=%d, z=%d, chan=%s): '
                         '%d < %d bytes; padding with zeros',
                         t_idx,
@@ -2228,16 +2316,18 @@ class OirFile(BinaryFile):
         return out
 
     def asxarray(self, *, out: OutputType = None) -> DataArray:
-        """Return image data as xarray DataArray.
+        """Return image data and selected metadata as xarray DataArray.
 
         Parameters:
             out:
-                Output destination for image data.
-                Passed to :py:meth:`asarray`.
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
 
         Returns:
-            :py:class:`xarray.DataArray`
-                Image data with coordinates, dimensions, and attributes.
+            Image data with coordinates, dimensions, and attributes.
 
         """
         from xarray import DataArray
@@ -2250,6 +2340,7 @@ class OirFile(BinaryFile):
             attrs=self.attrs,
         )
 
+    @override
     def __str__(self) -> str:
         return indent(
             repr(self),
@@ -2268,17 +2359,19 @@ class PoirFile(collections.abc.Mapping[str, OirFile]):
     """POIR file.
 
     POIR files are ZIP archives containing one or more OIR files.
-    ``PoirFile`` implements the :py:class:`collections.abc.Mapping` interface,
+
+    PoirFile implements the ``collections.abc.Mapping`` interface,
     mapping OIR file paths within the archive to lazily opened
     :py:class:`OirFile` instances.
 
-    ``PoirFile`` instances must be closed with :py:meth:`PoirFile.close`,
-    which is automatically called when using the 'with' context manager.
+    PoirFile instances must be closed with :py:meth:`PoirFile.close`,
+    which is automatically called when using the ``with`` context manager.
 
     Parameters:
         file:
             Path to POIR file or readable binary stream.
         squeeze:
+            Remove acquired dimensions of length one from images.
             Passed to each :py:class:`OirFile`.
 
     Raises:
@@ -2306,13 +2399,14 @@ class PoirFile(collections.abc.Mapping[str, OirFile]):
         try:
             self._zipfile = zipfile.ZipFile(file, 'r')
         except zipfile.BadZipFile as exc:
-            raise OirFileError('not a POIR file, invalid ZIP archive') from exc
+            msg = 'not a POIR file, invalid ZIP archive'
+            raise OirFileError(msg) from exc
         self._names = [
             info.filename
             for info in self._zipfile.infolist()
             if info.filename.lower().endswith('.oir')
         ]
-        if isinstance(file, (str, os.PathLike)):
+        if isinstance(file, str | os.PathLike):
             self._path = os.path.abspath(file)
         self._name = (
             os.path.basename(self._path)
@@ -2342,6 +2436,7 @@ class PoirFile(collections.abc.Mapping[str, OirFile]):
     def __repr__(self) -> str:
         return f'<PoirFile {self._name!r} ({len(self._names)} OIR files)>'
 
+    @override
     def __str__(self) -> str:
         lines = [repr(self)]
         for name in self._names:
@@ -2402,19 +2497,21 @@ class MpoirFile(collections.abc.Mapping[str, PoirFile]):
 
     MPOIR files are ZIP archives containing an ``matl.omp2info`` tile layout
     file and one POIR file per field of a mosaic or multi-position acquisition.
-    ``MpoirFile`` also handles standalone ``matl.omp2info`` files found
+
+    MpoirFile also handles standalone ``matl.omp2info`` files found
     alongside POIR files on the filesystem.
 
-    ``MpoirFile`` maps POIR file names to lazily opened :py:class:`PoirFile`
+    MpoirFile maps POIR file names to lazily opened :py:class:`PoirFile`
     instances.
 
-    ``MpoirFile`` instances must be closed with :py:meth:`MpoirFile.close`,
-    which is automatically called when using the 'with' context manager.
+    MpoirFile instances must be closed with :py:meth:`MpoirFile.close`,
+    which is automatically called when using the ``with`` context manager.
 
     Parameters:
         file:
             Path to ``.mpoir`` or ``matl.omp2info`` file.
         squeeze:
+            Remove acquired dimensions of length one from images.
             Passed to each :py:class:`PoirFile`.
 
     Raises:
@@ -2533,6 +2630,7 @@ class MpoirFile(collections.abc.Mapping[str, PoirFile]):
             f' ({len(self)} POIR files, {len(self._groups)} groups)>'
         )
 
+    @override
     def __str__(self) -> str:
         lines = [repr(self)]
         for name in self._names:
@@ -2574,12 +2672,12 @@ class MpoirFile(collections.abc.Mapping[str, PoirFile]):
 
     @property
     def stage_overlap(self) -> int | None:
-        """Stage overlap in pixels from matl:stage/matl:overlap."""
+        """Stage overlap in pixels from matl:stage/matl:overlap, if any."""
         return self._stage_overlap
 
     @property
     def map_image(self) -> str | None:
-        """Reference map OIR filename from matl:map/matl:image."""
+        """Reference map OIR filename from matl:map/matl:image, if any."""
         return self._map_image
 
     @property
@@ -2614,7 +2712,8 @@ class MpoirFile(collections.abc.Mapping[str, PoirFile]):
     ) -> tuple[tuple[OirGroup, ...], int | None, str | None, tuple[str, ...]]:
         """Return metadata from omp2info XML.
 
-        Return (groups, stage_overlap, map_image, poir_names).
+        Returns:
+            Groups, stage overlap, map image name, and POIR file names.
 
         """
         # capture xmlns: prefix-URI declarations before ElementTree strips them
@@ -2737,7 +2836,7 @@ class OirReference:
     certain acquisition modes like line scans.
     They are 2D ``(Y, X)`` or 3D ``(C, Y, X)`` arrays.
 
-    ``OirReference`` objects are returned by :py:attr:`OirFile.reference`
+    OirReference objects are returned by :py:attr:`OirFile.reference`
     and should not be created directly. They hold a reference to the parent
     :py:class:`OirFile` and become invalid after it is closed.
 
@@ -2814,12 +2913,12 @@ class OirReference:
 
     @property
     def line_roi(self) -> tuple[float, float, float, float] | None:
-        """Line ROI coordinates ``(x1, y1, x2, y2)``, or None."""
+        """Line ROI coordinates ``(x1, y1, x2, y2)``, if any."""
         return self._line_roi
 
     @cached_property
     def attrs(self) -> dict[str, Any]:
-        """Selected metadata as dict."""
+        """Selected metadata."""
         attrs: dict[str, Any] = {}
         for key in ('coord_offsets', 'coord_scales', 'coord_units'):
             if key not in attrs:
@@ -2913,15 +3012,18 @@ class OirReference:
         return tuple(ordered)
 
     def asarray(self, *, out: OutputType = None) -> NDArray[Any]:
-        """Return reference image data as NumPy array.
+        """Return image data as NumPy array.
 
         Parameters:
             out:
-                Output destination for image data.
-                Passed to :py:func:`create_output`.
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
 
         Returns:
-            NumPy array containing reference image data.
+            Reference image data.
 
         """
         out = create_output(
@@ -2945,7 +3047,7 @@ class OirReference:
             if len(plane) > 0:
                 # detect and pad incomplete planes
                 if len(plane) < expected:
-                    logger().warning(
+                    logger().error(
                         'incomplete reference plane at chan=%s: '
                         '%d < %d bytes; padding with zeros',
                         guid,
@@ -2964,16 +3066,18 @@ class OirReference:
         return out
 
     def asxarray(self, *, out: OutputType = None) -> DataArray:
-        """Return reference image data as xarray DataArray.
+        """Return image data and selected metadata as xarray DataArray.
 
         Parameters:
             out:
-                Output destination for image data.
-                Passed to :py:meth:`asarray`.
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
 
         Returns:
-            :py:class:`xarray.DataArray`
-                Reference image data with coordinates and dimensions.
+            Reference image data with coordinates and dimensions.
 
         """
         from xarray import DataArray
@@ -2986,6 +3090,7 @@ class OirReference:
             attrs=self.attrs,
         )
 
+    @override
     def __str__(self) -> str:
         info = [repr(self)]
         if self._line_roi is not None:
@@ -2993,6 +3098,7 @@ class OirReference:
             info.append(f'line_roi: ({x1}, {y1}, {x2}, {y2})')
         return indent(*info)
 
+    @override
     def __repr__(self) -> str:
         dims = ', '.join(f'{k}: {v}' for k, v in self.sizes.items())
         return f'<OirReference ({dims}) {self.dtype}>'
@@ -3015,7 +3121,7 @@ class OirFrameProperties:
     """Number of bits per sample."""
 
     colortype: str
-    """Color type, for example 'RGB'."""
+    """Color type, for example ``'RGB'``."""
 
     dtype: numpy.dtype[Any]
     """NumPy data type of image samples."""
@@ -3050,7 +3156,7 @@ class OirScanner:
     """Frames per millisecond."""
 
     series_interval: float
-    """Series interval in millisecond."""
+    """Series interval in milliseconds."""
 
     focus: int
     """Scanner focus."""
@@ -3070,10 +3176,10 @@ class OirChannel:
     """Channel order index."""
 
     start_wavelength: float | None = None
-    """Emission start wavelength in nm or None."""
+    """Emission start wavelength in nm, if any."""
 
     end_wavelength: float | None = None
-    """Emission end wavelength in nm or None."""
+    """Emission end wavelength in nm, if any."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -3081,7 +3187,7 @@ class OirArea:
     """Tile or field area from matl.omp2info."""
 
     poir_file: str | None
-    """POIR filename for this area or None for stitch-only areas."""
+    """POIR filename for this area, or None for stitch-only areas."""
 
     x_index: int
     """Grid column index."""
@@ -3104,7 +3210,7 @@ class OirGroup:
     """Group was acquired as stitched mosaic."""
 
     stitch_image: str | None
-    """Pre-stitched merged POIR filename or None if not stitched."""
+    """Pre-stitched merged POIR filename, or None if not stitched."""
 
     num_x_areas: int
     """Number of areas along X axis."""
@@ -3196,6 +3302,16 @@ FILE_EXTENSIONS = {
 """Supported file extensions of OIR, POIR, MPOIR, and OMP2INFO files."""
 
 
+def logger() -> logging.Logger:
+    """Return logger for oirfile module.
+
+    Returns:
+        Logger named ``'oirfile'``.
+
+    """
+    return logging.getLogger('oirfile')
+
+
 def create_output(
     out: OutputType,
     /,
@@ -3204,41 +3320,53 @@ def create_output(
     *,
     mode: Literal['r+', 'w+', 'r', 'c'] = 'w+',
     suffix: str | None = None,
-    fillvalue: float | None = None,
+    fillvalue: ArrayLike | None = None,
 ) -> NDArray[Any] | numpy.memmap[Any, Any]:
-    """Return NumPy array where data of shape and dtype can be copied.
+    """Return NumPy array of shape and dtype for writing data into.
 
     Parameters:
         out:
-            Kind of array of ``shape`` and ``dtype`` to return:
+            Destination used for returned array.
 
-                ``None``:
-                    Return new array.
-                ``numpy.ndarray``:
-                    Return view of existing array.
-                ``'memmap'`` or ``'memmap:tempdir'``:
-                    Return memory-map to array stored in temporary binary file.
-                ``str`` or open file:
-                    Return memory-map to array stored in specified binary file.
+            - ``None``:
+              Return new array.
+            - ``numpy.ndarray``:
+              Return view of existing array.
+            - ``'memmap'`` or ``'memmap:<dir>'``:
+              Return memory-map to array stored in temporary binary file
+              in the system temporary directory or in ``<dir>``.
+            - ``str`` or open file:
+              Return memory-map to array stored in specified binary file.
+
         shape:
             Shape of array to return.
+            If ``out`` is an existing array, it must be reshapable
+            to ``shape``.
         dtype:
             Data type of array to return.
-            If ``out`` is an existing array, ``dtype`` must be castable to its
-            data type.
+            If ``None``, use the NumPy default ``float64``.
+            If ``out`` is an existing array, ``dtype`` must be safely
+            castable to its data type.
         mode:
-            File mode to create memory-mapped array.
-            The default is 'w+' to create new, or overwrite existing file for
-            reading and writing.
+            File mode for memory-mapped array, passed to ``numpy.memmap``.
+
+            - ``'w+'`` (default):
+              create or overwrite file for reading and writing.
+            - ``'r+'``: open existing file for reading and writing.
+            - ``'r'``: open file read-only.
+            - ``'c'``: open file copy-on-write.
+
+            Ignored if ``out`` is ``None`` or an existing array.
         suffix:
-            Suffix of ``NamedTemporaryFile`` if ``out`` is ``'memmap'``.
-            The default is '.memmap'.
+            Temporary file suffix for memory-mapped output.
+            Defaults to ``'.memmap'``.
         fillvalue:
             Value to initialize output array.
-            By default, return uninitialized array.
+            Must be broadcastable to ``shape``.
+            If ``None`` (default), leave the output uninitialized.
 
     Returns:
-        NumPy array or memory-mapped array of ``shape`` and ``dtype``.
+        Array of ``shape`` and ``dtype``, as view, new array, or memory-map.
 
     Raises:
         ValueError:
@@ -3251,9 +3379,10 @@ def create_output(
     if out is None:
         if fillvalue is None:
             return numpy.empty(shape, dtype)
-        if fillvalue:
-            return numpy.full(shape, fillvalue, dtype)
-        return numpy.zeros(shape, dtype)
+        if numpy.ndim(fillvalue) == 0 and not fillvalue:
+            # zeros is faster than full: pages are zeroed lazily by the OS
+            return numpy.zeros(shape, dtype)
+        return numpy.full(shape, fillvalue, dtype)
     if isinstance(out, numpy.ndarray):
         if product(shape) != product(out.shape):
             msg = f'cannot reshape {shape} to {out.shape}'
@@ -3264,7 +3393,7 @@ def create_output(
         if out.shape != shape:
             out = out.reshape(shape, copy=False)
         if fillvalue is not None:
-            out.fill(fillvalue)
+            out[...] = fillvalue
         return out
     if isinstance(out, str) and out[:6] == 'memmap':
         import tempfile
@@ -3275,23 +3404,18 @@ def create_output(
         with tempfile.NamedTemporaryFile(dir=tempdir, suffix=suffix) as fh:
             out = numpy.memmap(fh, shape=shape, dtype=dtype, mode=mode)
             if fillvalue is not None:
-                out.fill(fillvalue)
+                out[...] = fillvalue
             return out
     out = numpy.memmap(out, shape=shape, dtype=dtype, mode=mode)
     if fillvalue is not None:
-        out.fill(fillvalue)
+        out[...] = fillvalue
     return out
-
-
-def logger() -> logging.Logger:
-    """Return module logger."""
-    return logging.getLogger('oirfile')
 
 
 def product(iterable: Iterable[int], /) -> int:
     """Return product of integers.
 
-    Like math.prod, but does not overflow with numpy arrays.
+    Like ``math.prod``, but does not overflow with NumPy arrays.
 
     """
     prod = 1
@@ -3322,11 +3446,19 @@ def askopenfilename(**kwargs: Any) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Command line usage main function.
+    """Run command line interface.
 
     Preview image and metadata in specified files or all files in directory.
 
     ``python -m oirfile file_or_directory``
+
+    Parameters:
+        argv:
+            Command line arguments including program name.
+            By default, use ``sys.argv``.
+
+    Returns:
+        Exit status code, ``0`` for success.
 
     """
     from glob import glob
@@ -3368,7 +3500,7 @@ def main(argv: list[str] | None = None) -> int:
         files = argv[1:]
 
     def _show_oir(oir: OirFile, /, *, plot: bool = True) -> bool:
-        """Print and optionally plot one OirFile. Return True if plotted."""
+        """Print and optionally plot OIR file, return ``True`` if plotted."""
         print(oir)
         print()
         try:
