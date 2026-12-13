@@ -1108,6 +1108,20 @@ def test_oir_z_no_c():
         assert data.shape == (35, 512, 512)
 
 
+def test_oir_time_scale_with_offset():
+    """Time spacing excludes the start time and spans a full Z stack."""
+    oir = OirFile.__new__(OirFile)
+    oir.sizes = {'T': 2, 'Z': 2, 'Y': 1, 'X': 1}
+    oir._pixel_length_x = oir._pixel_length_y = 0.0
+    oir._frame_positions = {
+        'TIMELAPSE': [1500.0, 1510.0, 1750.0, 1760.0],
+        'ZSTACK': [0.0, 1.0, 0.0, 1.0],
+    }
+    assert oir.coords['T'] == pytest.approx([1.5, 1.75])
+    assert oir.coord_offsets['T'] == pytest.approx(1.5)
+    assert oir.coord_scales['T'] == pytest.approx(0.25)
+
+
 def test_oir_t_no_c():
     """Test OirFile with T dimension but no C, and no IMAGEDEFINITION."""
     fname = DATA / 'Caged Glu-3 point.oir'

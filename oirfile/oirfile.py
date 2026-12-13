@@ -1936,7 +1936,7 @@ class OirFile(BinaryFile):
             nframes = sizes.get('L', 1) * sizes.get('Z', 1)
             positions = self._frame_positions.get('TIMELAPSE')
             if positions and len(positions) == nframes * sizes['T']:
-                scales['T'] = float(positions[nframes]) / 1000.0
+                scales['T'] = (positions[nframes] - positions[0]) / 1000.0
             else:
                 info = self._axis_info.get('TIMELAPSE', {})
                 step = info.get('step', 1.0)
