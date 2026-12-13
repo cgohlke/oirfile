@@ -4,6 +4,12 @@
 Revisions
 =========
 
+2026.12.12
+
+- Fix T coordinate scale when first timestamp is nonzero (#5).
+- Update shared code.
+- Improve docstrings.
+
 2026.10.22
 
 - Support MPOIR archives via MpoirFile class.
