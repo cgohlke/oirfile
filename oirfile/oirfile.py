@@ -42,7 +42,7 @@ FluoView fluorescence microscopy software.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.12.12
+:Version: 2026.12.16
 :DOI: `10.5281/zenodo.18916509 <https://doi.org/10.5281/zenodo.18916509>`_
 
 Quickstart
@@ -73,6 +73,12 @@ This revision was tested with the following requirements and dependencies
 
 Revisions
 ---------
+
+2026.12.16
+
+- Add Omp2infoFile class to read matl.omp2info files.
+- Remove matl.omp2info support from MpoirFile (breaking).
+- Add MpoirFile.thumbnail property.
 
 2026.12.12
 
@@ -113,6 +119,8 @@ Revisions
 
 - …
 
+Refer to the CHANGES file for older revisions.
+
 Notes
 -----
 
@@ -146,6 +154,8 @@ while companions contain additional pixel blocks.
 POIR files are ZIP archives containing one or more OIR files.
 MPOIR files are ZIP archives containing a ``matl.omp2info`` tile layout
 file and one POIR file per field of a mosaic acquisition.
+Standalone ``matl.omp2info`` files may reference OIR or POIR files in the
+same directory.
 
 This library is not feature-complete. Writing OIR files, compressed pixel
 data, and stitching mosaic tiles are not supported.
@@ -161,14 +171,20 @@ Examples
 
 Import functions and classes used in these examples:
 
->>> from oirfile import OirFile
+>>> from oirfile import METADATA, MpoirFile, OirFile, Omp2infoFile, PoirFile
 
-Read an image and metadata from an OIR file:
+Read image, reference, and metadata from an OIR file:
 
 >>> with OirFile('tests/data/Test.oir') as oir:
-...     xml_metadata = oir.xml_metadata
+...     print(oir)
+...     xml_metadata = oir.xml_metadata  # dict of XML str lists by block type
+...     xml = xml_metadata[METADATA.LSMIMAGE][0]  # one XML string
 ...     oir.asxarray()
+...     oir.reference.asarray()
 ...
+<OirFile 'Test.oir' (Z: 10, C: 4, Y: 640, X: 640) uint16>
+  path: ...Test.oir
+  <OirReference (C: 4, Y: 640, X: 640) uint16>
 <xarray.DataArray 'Test.oir' (Z: 10, C: 4, Y: 640, X: 640)> Size: 33MB
 array([[[[...]]]],
       shape=(10, 4, 640, 640), dtype=uint16)
@@ -183,6 +199,52 @@ Attributes...
     datetime:             2020-12-23T14:44:50.939+13:00
     ...
     channel_wavelengths:  {'CH1': (None, None), 'CH2': (500.0, 600.0),...
+array([[[...]]],
+      shape=(4, 640, 640), dtype=uint16)
+
+Access an OIR file in a POIR archive:
+
+>>> with PoirFile('tests/data/stitch.poir') as poir:
+...     print(poir)
+...     oir = poir[next(iter(poir))]
+...     oir.sizes
+...
+<PoirFile 'stitch.poir' (2 OIR files)>
+  Stitch_A01_G001^XY_Camera.oir
+  Stitch_A01_G001_0001^3D_LSM.oir
+{'S': 3, 'Y': 1741, 'X': 1741}
+
+Access an OIR file in an MPOIR archive:
+
+>>> with MpoirFile(
+...     'tests/data/zenodo-22017632/07_multi_position'
+...     '/multi_position_3_fields.mpoir'
+... ) as mpoir:
+...     print(mpoir)
+...     xml = mpoir.xml_metadata
+...     poir = mpoir[next(iter(mpoir))]
+...     oir = poir[next(iter(poir))]
+...     oir.sizes
+<MpoirFile 'multi_position_3_fields.mpoir' (3 files, 3 groups)>
+  260818_1738_005_X001_Y001_G001_A001.poir
+  ...
+  260818_1738_007_X001_Y001_G003_A001.poir
+{'C': 3, 'Y': 1024, 'X': 1024}
+
+Access an OIR file listed in a ``matl.omp2info`` tile layout file:
+
+>>> with Omp2infoFile(
+...     'tests/data/zenodo-13680725/tiles/matl.omp2info'
+... ) as omp2info:
+...     print(omp2info)
+...     xml = omp2info.xml_metadata
+...     oir = omp2info[next(iter(omp2info))]
+...     oir.sizes
+<Omp2infoFile 'tiles' (25 files, 1 groups)>
+  tiling-sample-brain-section_A01_G001_0001.oir
+  ...
+  tiling-sample-brain-section_A01_G001_0025.oir
+{'Z': 53, 'C': 2, 'Y': 512, 'X': 512}
 
 View the image and metadata in an OIR file from the console::
 
@@ -192,7 +254,7 @@ View the image and metadata in an OIR file from the console::
 
 from __future__ import annotations
 
-__version__ = '2026.12.12'
+__version__ = '2026.12.16'
 
 __all__ = [
     'FILE_EXTENSIONS',
@@ -205,6 +267,7 @@ __all__ = [
     'OirGroup',
     'OirReference',
     'OirScanner',
+    'Omp2infoFile',
     'OutputType',
     'PoirFile',
     '__version__',
@@ -2342,10 +2405,12 @@ class OirFile(BinaryFile):
 
     @override
     def __str__(self) -> str:
+        count = len(self._companion_files)
         return indent(
             repr(self),
             f'path: {self._path}',
             self.reference or '',
+            (f'companion files: {count}') if count else '',
         )
 
     @override
@@ -2367,6 +2432,8 @@ class PoirFile(collections.abc.Mapping[str, OirFile]):
     PoirFile instances must be closed with :py:meth:`PoirFile.close`,
     which is automatically called when using the ``with`` context manager.
 
+    PoirFile do not contain XML metadata.
+
     Parameters:
         file:
             Path to POIR file or readable binary stream.
@@ -2375,7 +2442,8 @@ class PoirFile(collections.abc.Mapping[str, OirFile]):
             Passed to each :py:class:`OirFile`.
 
     Raises:
-        OirFileError: File is not a valid POIR (ZIP) archive.
+        OirFileError:
+            File is not a valid POIR (ZIP) archive.
 
     """
 
@@ -2491,42 +2559,13 @@ class PoirFile(collections.abc.Mapping[str, OirFile]):
         self.close()
 
 
-@final
-class MpoirFile(collections.abc.Mapping[str, PoirFile]):
-    """MPOIR file or directory with matl.omp2info tile layout.
+class Omp2infoMapping[T: OirFile | PoirFile](collections.abc.Mapping[str, T]):
+    """Base class for mappings of files listed in matl.omp2info layouts."""
 
-    MPOIR files are ZIP archives containing an ``matl.omp2info`` tile layout
-    file and one POIR file per field of a mosaic or multi-position acquisition.
-
-    MpoirFile also handles standalone ``matl.omp2info`` files found
-    alongside POIR files on the filesystem.
-
-    MpoirFile maps POIR file names to lazily opened :py:class:`PoirFile`
-    instances.
-
-    MpoirFile instances must be closed with :py:meth:`MpoirFile.close`,
-    which is automatically called when using the ``with`` context manager.
-
-    Parameters:
-        file:
-            Path to ``.mpoir`` or ``matl.omp2info`` file.
-        squeeze:
-            Remove acquired dimensions of length one from images.
-            Passed to each :py:class:`PoirFile`.
-
-    Raises:
-        OirFileError: File is not a valid MPOIR archive or omp2info layout.
-
-    """
-
-    _zipfile: zipfile.ZipFile | None
-    # entry-name prefix within the ZIP for sibling POIR files
-    _omp2info_prefix: str
-    _dir: str
     _path: str
     _name: str
     _names: tuple[str, ...]
-    _cache: dict[str, PoirFile]
+    _cache: dict[str, T]
     _groups: tuple[OirGroup, ...]
     _stage_overlap: int | None
     _map_image: str | None
@@ -2535,85 +2574,20 @@ class MpoirFile(collections.abc.Mapping[str, PoirFile]):
     _closed: bool
 
     def __init__(
-        self,
-        file: str | os.PathLike[Any],
-        /,
-        *,
-        squeeze: bool = True,
+        self, xml: str, /, *, name: str, path: str, squeeze: bool
     ) -> None:
+        self._name = name
+        self._path = path
         self._squeeze = bool(squeeze)
-        self._zipfile = None
-        self._omp2info_prefix = ''
-        self._dir = ''
-        self._path = ''
         self._cache = {}
         self._closed = False
-
-        path = os.fspath(file)
-
-        if os.path.isfile(path):
-            self._path = os.path.abspath(path)
-            ext = os.path.splitext(path)[-1].lower()
-            if ext == '.mpoir':
-                try:
-                    self._zipfile = zipfile.ZipFile(path, 'r')
-                except zipfile.BadZipFile as exc:
-                    msg = 'not an MPOIR file, invalid ZIP archive'
-                    raise OirFileError(msg) from exc
-                names = self._zipfile.namelist()
-                omp2info_entry = next(
-                    (
-                        n
-                        for n in names
-                        if n == 'matl.omp2info' or n.endswith('/matl.omp2info')
-                    ),
-                    None,
-                )
-                if omp2info_entry is None:
-                    self._zipfile.close()
-                    msg = 'MPOIR archive contains no matl.omp2info'
-                    raise OirFileError(msg)
-                self._omp2info_prefix = omp2info_entry[: -len('matl.omp2info')]
-                xml = self._zipfile.read(omp2info_entry).decode()
-                self._name = os.path.basename(path)
-            elif (
-                os.path.basename(path) == 'matl.omp2info' or ext == '.omp2info'
-            ):
-                self._dir = os.path.dirname(os.path.abspath(path))
-                with open(path, encoding='utf-8') as fh:
-                    xml = fh.read()
-                self._name = os.path.basename(self._dir)
-            else:
-                msg = f'expected .mpoir or matl.omp2info, got {path!r}'
-                raise ValueError(msg)
-        else:
-            msg = f'{path!r} is not a file'
-            raise ValueError(msg)
-
         self._xml_metadata = xml
         (
             self._groups,
             self._stage_overlap,
             self._map_image,
             self._names,
-        ) = MpoirFile._parse_omp2info(xml)
-
-    @override
-    def __getitem__(self, name: str) -> PoirFile:
-        if name not in self._cache:
-            if name not in self._names:
-                raise KeyError(name)
-            if self._zipfile is not None:
-                stream = io.BytesIO(
-                    self._zipfile.read(self._omp2info_prefix + name)
-                )
-                stream.name = name
-                self._cache[name] = PoirFile(stream, squeeze=self._squeeze)
-            else:
-                self._cache[name] = PoirFile(
-                    os.path.join(self._dir, name), squeeze=self._squeeze
-                )
-        return self._cache[name]
+        ) = self._parse_omp2info(xml)
 
     @override
     def __iter__(self) -> Iterator[str]:
@@ -2626,8 +2600,8 @@ class MpoirFile(collections.abc.Mapping[str, PoirFile]):
     @override
     def __repr__(self) -> str:
         return (
-            f'<MpoirFile {self._name!r}'
-            f' ({len(self)} POIR files, {len(self._groups)} groups)>'
+            f'<{type(self).__name__} {self._name!r}'
+            f' ({len(self)} files, {len(self._groups)} groups)>'
         )
 
     @override
@@ -2686,13 +2660,10 @@ class MpoirFile(collections.abc.Mapping[str, PoirFile]):
         return self._xml_metadata
 
     def close(self) -> None:
-        """Close MPOIR file and all open POIR files."""
-        for poir in self._cache.values():
-            poir.close()
+        """Close file and all open OIR and POIR files."""
+        for item in self._cache.values():
+            item.close()
         self._cache.clear()
-        if self._zipfile is not None:
-            with contextlib.suppress(Exception):
-                self._zipfile.close()
         self._closed = True
 
     def __enter__(self) -> Self:
@@ -2827,6 +2798,180 @@ class MpoirFile(collections.abc.Mapping[str, PoirFile]):
             )
 
         return tuple(groups), stage_overlap, map_image, tuple(poir_names)
+
+
+@final
+class MpoirFile(Omp2infoMapping[PoirFile]):
+    """MPOIR file.
+
+    MPOIR files are ZIP archives containing an ``matl.omp2info`` tile layout
+    file and one POIR file per field of a mosaic or multi-position
+    acquisition.
+
+    MpoirFile maps POIR file names to lazily opened :py:class:`PoirFile`
+    instances. To read ``matl.omp2info`` files on the filesystem, which may
+    reference OIR or POIR files, use :py:class:`Omp2infoFile`.
+
+    MpoirFile instances must be closed with :py:meth:`MpoirFile.close`,
+    which is automatically called when using the ``with`` context manager.
+
+    Parameters:
+        file:
+            Path to MPOIR file.
+        squeeze:
+            Remove acquired dimensions of length one from images.
+            Passed to each :py:class:`PoirFile`.
+
+    Raises:
+        OirFileError:
+            File is not a valid MPOIR archive.
+
+    """
+
+    _zipfile: zipfile.ZipFile
+    # entry-name prefix within the ZIP for sibling POIR files
+    _omp2info_prefix: str
+
+    def __init__(
+        self,
+        file: str | os.PathLike[Any],
+        /,
+        *,
+        squeeze: bool = True,
+    ) -> None:
+        path = os.fspath(file)
+        if not os.path.isfile(path):
+            msg = f'{path!r} is not a file'
+            raise ValueError(msg)
+        if os.path.splitext(path)[-1].lower() != '.mpoir':
+            msg = f'expected .mpoir file, got {path!r}'
+            raise ValueError(msg)
+        try:
+            self._zipfile = zipfile.ZipFile(path, 'r')
+        except zipfile.BadZipFile as exc:
+            msg = 'not an MPOIR file, invalid ZIP archive'
+            raise OirFileError(msg) from exc
+        omp2info_entry = next(
+            (
+                n
+                for n in self._zipfile.namelist()
+                if n == 'matl.omp2info' or n.endswith('/matl.omp2info')
+            ),
+            None,
+        )
+        if omp2info_entry is None:
+            self._zipfile.close()
+            msg = 'MPOIR archive contains no matl.omp2info'
+            raise OirFileError(msg)
+        self._omp2info_prefix = omp2info_entry[: -len('matl.omp2info')]
+        try:
+            super().__init__(
+                self._zipfile.read(omp2info_entry).decode(),
+                name=os.path.basename(path),
+                path=os.path.abspath(path),
+                squeeze=squeeze,
+            )
+        except Exception:
+            self._zipfile.close()
+            raise
+
+    @override
+    def __getitem__(self, name: str) -> PoirFile:
+        if name not in self._cache:
+            if name not in self._names:
+                raise KeyError(name)
+            stream = io.BytesIO(
+                self._zipfile.read(self._omp2info_prefix + name)
+            )
+            stream.name = name
+            self._cache[name] = PoirFile(stream, squeeze=self._squeeze)
+        return self._cache[name]
+
+    @cached_property
+    def thumbnail(self) -> bytes | None:
+        """Thumbnail image as raw bytes, if any.
+
+        The ``thumbnail`` entry of the archive has no header and no
+        dimensions. The pixel layout is undocumented.
+
+        """
+        try:
+            return self._zipfile.read(self._omp2info_prefix + 'thumbnail')
+        except KeyError:
+            return None
+
+    @override
+    def close(self) -> None:
+        """Close MPOIR file and all open POIR files."""
+        super().close()
+        with contextlib.suppress(Exception):
+            self._zipfile.close()
+
+
+@final
+class Omp2infoFile(Omp2infoMapping[OirFile | PoirFile]):
+    """OMP2INFO file.
+
+    OMP2INFO files are ``matl.omp2info`` XML tile layout files found
+    alongside the OIR or POIR files of a mosaic or multi-position
+    acquisition.
+
+    Omp2infoFile maps file names listed in the layout to lazily opened
+    :py:class:`PoirFile` instances for names with a ``.poir`` extension
+    and :py:class:`OirFile` instances otherwise.
+    Files are located in the directory containing the layout file.
+
+    Omp2infoFile instances must be closed with :py:meth:`Omp2infoFile.close`,
+    which is automatically called when using the ``with`` context manager.
+
+    Parameters:
+        file:
+            Path to ``matl.omp2info`` file.
+        squeeze:
+            Remove acquired dimensions of length one from images.
+            Passed to each :py:class:`OirFile` and :py:class:`PoirFile`.
+
+    """
+
+    def __init__(
+        self,
+        file: str | os.PathLike[Any],
+        /,
+        *,
+        squeeze: bool = True,
+    ) -> None:
+        path = os.fspath(file)
+        if not os.path.isfile(path):
+            msg = f'{path!r} is not a file'
+            raise ValueError(msg)
+        if (
+            os.path.basename(path) != 'matl.omp2info'
+            and os.path.splitext(path)[-1].lower() != '.omp2info'
+        ):
+            msg = f'expected matl.omp2info file, got {path!r}'
+            raise ValueError(msg)
+        path = os.path.abspath(path)
+        with open(path, encoding='utf-8') as fh:
+            xml = fh.read()
+        super().__init__(
+            xml,
+            name=os.path.basename(os.path.dirname(path)),
+            path=path,
+            squeeze=squeeze,
+        )
+
+    @override
+    def __getitem__(self, name: str) -> OirFile | PoirFile:
+        if name not in self._cache:
+            if name not in self._names:
+                raise KeyError(name)
+            path = os.path.join(os.path.dirname(self._path), name)
+            self._cache[name] = (
+                PoirFile(path, squeeze=self._squeeze)
+                if os.path.splitext(name)[-1].lower() == '.poir'
+                else OirFile(path, squeeze=self._squeeze)
+            )
+        return self._cache[name]
 
 
 class OirReference:
@@ -3611,20 +3756,29 @@ def main(argv: list[str] | None = None) -> int:
                 if poir_plotted:
                     pyplot.show()
             elif ext in {'.mpoir', '.omp2info'}:
-                mpoir_plotted = False
-                with MpoirFile(fname) as mpoir:
-                    print(mpoir)
+                item_plotted = False
+                container: MpoirFile | Omp2infoFile = (
+                    MpoirFile(fname)
+                    if ext == '.mpoir'
+                    else Omp2infoFile(fname)
+                )
+                with container:
+                    print(container)
                     print()
                     plot_count = 0
-                    for poir in mpoir.values():
-                        print(poir)
+                    for item in container.values():
+                        print(item)
                         print()
-                        for oir in poir.values():
+                        for oir in (
+                            item.values()
+                            if isinstance(item, PoirFile)
+                            else [item]
+                        ):
                             plotted = _show_oir(oir, plot=plot_count < 10)
                             if plotted:
                                 plot_count += 1
-                                mpoir_plotted = True
-                if mpoir_plotted:
+                                item_plotted = True
+                if item_plotted:
                     pyplot.show()
             else:
                 with OirFile(fname) as oir:
