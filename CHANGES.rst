@@ -4,6 +4,12 @@
 Revisions
 =========
 
+2026.12.16
+
+- Add Omp2infoFile class to read matl.omp2info files.
+- Remove matl.omp2info support from MpoirFile (breaking).
+- Add MpoirFile.thumbnail property.
+
 2026.12.12
 
 - Fix T coordinate scale when first timestamp is nonzero (#5).
