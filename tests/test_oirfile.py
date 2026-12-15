@@ -33,7 +33,7 @@
 
 """Unittests for the oirfile package.
 
-:Version: 2026.12.12
+:Version: 2026.12.16
 
 """
 
@@ -67,6 +67,7 @@ from oirfile import (
     OirGroup,
     OirReference,
     OirScanner,
+    Omp2infoFile,
     PoirFile,
     __version__,
     imread,
@@ -104,7 +105,8 @@ class TestFileCache:
 
             assert bytes(cache.read(str(file2), 2, 3)) == b'wxy'
             fh2 = cache._files[str(file2)]
-            assert fh1.closed
+            # getattr avoids narrowing fh1.closed to False
+            assert getattr(fh1, 'closed')  # noqa: B009
             assert not fh2.closed
             assert list(cache._files) == [str(file2)]
 
@@ -292,7 +294,7 @@ def test_oir(memmap: Literal[False, True]) -> None:
         assert xa.shape == oir.shape
         assert xa.dims == oir.dims
         assert list(xa.coords['C'].values) == ['CH2', 'CH3']
-        assert xa.name.endswith('30sec_sequence_frame_z stack.oir')
+        assert str(xa.name).endswith('30sec_sequence_frame_z stack.oir')
 
         # bitspersample and colortype properties
         assert oir.bitspersample == 16
@@ -408,7 +410,7 @@ def test_oir_asarray_out(out: str, tmp_path: pathlib.Path) -> None:
 
 def test_oir_line_roi() -> None:
     """Test OirReference with line_roi coordinates."""
-    fname = DATA / 'arvink1' / 'Fiber_000.oir'
+    fname = DATA / 'arvink1/Fiber_000.oir'
 
     with OirFile(fname) as oir:
         ref = oir.reference
@@ -447,7 +449,7 @@ def test_oir_thumbnail_only() -> None:
 
 def test_oir_no_thumbnail_no_reference() -> None:
     """Test OirFile with neither thumbnail nor reference image."""
-    fname = DATA / 'zenodo-13680725' / 'Map_A01.oir'
+    fname = DATA / 'zenodo-13680725/tiles/Map_A01.oir'
 
     with OirFile(fname) as oir:
         assert oir.thumbnail is None
@@ -458,7 +460,7 @@ def test_oir_no_thumbnail_no_reference() -> None:
 
 def test_oir_multifile() -> None:
     """Test OirFile spanning main file and companion files."""
-    fname = DATA / 'zenodo-13680725' / 'Stitch_A01_G001.oir'
+    fname = DATA / 'zenodo-13680725/Stitch_A01_G001.oir'
 
     with OirFile(fname, memmap=True) as oir:
         used = oir.companion_files
@@ -513,7 +515,7 @@ def test_oir_empty_colortype() -> None:
 
 def test_oir_issues3_reference() -> None:
     """Test reference image from issues3 time-series file."""
-    fname = DATA / 'issues3' / '20190416_b_0001.oir'
+    fname = DATA / 'issues3/20190416_b_0001.oir'
 
     with OirFile(fname) as oir:
         assert oir.sizes == {'T': 2, 'Y': 512, 'X': 512}
@@ -547,7 +549,7 @@ def test_oir_issues3_reference() -> None:
 
 def test_oir_issues3_line_scan() -> None:
     """Test line scan with line_roi from issues3."""
-    fname = DATA / 'issues3' / '20251030_A106_0002.oir'
+    fname = DATA / 'issues3/20251030_A106_0002.oir'
 
     with OirFile(fname) as oir:
         # line-scan kymograph
@@ -641,9 +643,7 @@ def test_oir_camera_rgb() -> None:
 
 def test_oir_snapshot_color2d() -> None:
     """Test PoirFile snapshot COLOR2D: short UID format t<N>_<guid>_<blk>."""
-    fname = (
-        DATA / 'zenodo-22017632' / '06_snapshot' / 'snapshot_color_10x.poir'
-    )
+    fname = DATA / 'zenodo-22017632/06_snapshot/snapshot_color_10x.poir'
     if not fname.exists():
         pytest.skip('zenodo-22017632 data not available')
 
@@ -733,7 +733,7 @@ def test_oir_t_l_z() -> None:
 
 def test_oir_z_no_c() -> None:
     """Test OirFile with Z dimension but no C (single-channel Z-stack)."""
-    fname = DATA / 'etienne' / 'coupe shg stack_0001.oir'
+    fname = DATA / 'etienne/coupe shg stack_0001.oir'
 
     with OirFile(fname) as oir:
         assert oir.sizes == {'Z': 35, 'Y': 512, 'X': 512}
@@ -753,7 +753,7 @@ def test_oir_time_scale_with_offset() -> None:
     """Test T scale excludes start time with multiple Z planes (#5)."""
     # https://github.com/cgohlke/oirfile/issues/5
     oir = OirFile.__new__(OirFile)
-    oir.sizes = {'T': 2, 'Z': 2, 'Y': 1, 'X': 1}  # type: ignore[misc]
+    oir.sizes = {'T': 2, 'Z': 2, 'Y': 1, 'X': 1}
     oir._pixel_length_x = oir._pixel_length_y = 0.0
     oir._frame_positions = {
         'TIMELAPSE': [1500.0, 1510.0, 1750.0, 1760.0],
@@ -784,7 +784,7 @@ def test_oir_t_no_c() -> None:
 
 def test_oir_line_scan() -> None:
     """Test OirFile with Y exceeding per-frame height (long line scan)."""
-    fname = DATA / 'arvink1' / 'Fiber_000.oir'
+    fname = DATA / 'arvink1/Fiber_000.oir'
 
     with OirFile(fname) as oir:
         assert oir.is_linescan
@@ -806,7 +806,7 @@ def test_oir_line_scan() -> None:
 
 def test_oir_empty_dims() -> None:
     """Test OirFile with no spatial dimensions (scalar image)."""
-    fname = DATA / 'zenodo-13680725' / 'Map_A01.oir'
+    fname = DATA / 'zenodo-13680725/tiles/Map_A01.oir'
 
     with OirFile(fname) as oir:
         assert oir.sizes == {}
@@ -893,6 +893,9 @@ def test_mpoir_from_zip() -> None:
         assert mpoir.stage_overlap == 20
         assert mpoir.map_image == 'Map_A01.oir'
         assert mpoir.xml_metadata.startswith('<?xml')
+        thumb = mpoir.thumbnail
+        assert thumb is not None
+        assert len(thumb) == 162408
         assert len(mpoir.groups) == 3
         assert len(mpoir) == 3
         for group in mpoir.groups:
@@ -921,30 +924,36 @@ def test_mpoir_from_zip() -> None:
     assert mpoir.closed
 
 
-def test_mpoir_from_omp2info() -> None:
-    """Test MpoirFile from matl.omp2info file."""
+def test_omp2info_multi_position() -> None:
+    """Test Omp2infoFile from matl.omp2info file referencing POIR files."""
     fname = DATA / 'zenodo-22017632/07_multi_position/mpoir/matl.omp2info'
     if not fname.exists():
         pytest.skip(reason=f'{fname} not found')
-    with MpoirFile(fname) as mpoir:
-        assert len(mpoir.groups) == 3
-        assert len(mpoir) == 3
-        assert mpoir.filepath == os.path.abspath(fname)
-        assert mpoir.dirname == os.path.abspath(fname.parent)
-        assert mpoir.filename == 'matl.omp2info'
-        assert mpoir.name == fname.parent.name
-        for poir in mpoir.values():
+    with Omp2infoFile(fname) as omp2info:
+        str(omp2info)
+        repr(omp2info)
+        assert len(omp2info.groups) == 3
+        assert len(omp2info) == 3
+        assert omp2info.filepath == os.path.abspath(fname)
+        assert omp2info.dirname == os.path.abspath(fname.parent)
+        assert omp2info.filename == 'matl.omp2info'
+        assert omp2info.name == fname.parent.name
+        assert omp2info.xml_metadata.startswith('<?xml')
+        with open(fname, encoding='utf-8') as fh:
+            assert omp2info.xml_metadata == fh.read()
+        for poir in omp2info.values():
             assert isinstance(poir, PoirFile)
+    assert omp2info.closed
 
 
-def test_mpoir_stitch_merged_only() -> None:
-    """Test MpoirFile stitch merged only: 1 group, stitching=True, 1 field."""
+def test_omp2info_stitch_merged_only() -> None:
+    """Test Omp2infoFile stitch merged only: 1 group, 1 field."""
     fname = DATA / 'zenodo-22017632/08_stitch_merged_only/matl.omp2info'
     if not fname.exists():
         pytest.skip(reason=f'{fname} not found')
-    with MpoirFile(fname) as mpoir:
-        assert len(mpoir.groups) == 1
-        group = mpoir.groups[0]
+    with Omp2infoFile(fname) as omp2info:
+        assert len(omp2info.groups) == 1
+        group = omp2info.groups[0]
         assert group.stitching
         assert group.stitch_image == '260818_1715_002_G001.poir'
         assert group.num_x_areas == 2
@@ -952,21 +961,21 @@ def test_mpoir_stitch_merged_only() -> None:
         assert len(group.areas) == 4
         for area in group.areas:
             assert area.poir_file is None  # no per-area images, merged only
-        assert list(mpoir) == ['260818_1715_002_G001.poir']
-        poir = mpoir['260818_1715_002_G001.poir']
+        assert list(omp2info) == ['260818_1715_002_G001.poir']
+        poir = omp2info['260818_1715_002_G001.poir']
         assert isinstance(poir, PoirFile)
         assert len(poir) > 0
 
 
-def test_mpoir_stitch_per_area() -> None:
-    """Test MpoirFile stitch per area."""
+def test_omp2info_stitch_per_area() -> None:
+    """Test Omp2infoFile stitch per area."""
     # 1 group, 5 fields (1 stitch + 4 tiles)
     fname = DATA / 'zenodo-22017632/09_stitch_per_area/matl.omp2info'
     if not fname.exists():
         pytest.skip(reason=f'{fname} not found')
-    with MpoirFile(fname) as mpoir:
-        assert len(mpoir.groups) == 1
-        group = mpoir.groups[0]
+    with Omp2infoFile(fname) as omp2info:
+        assert len(omp2info.groups) == 1
+        group = omp2info.groups[0]
         assert group.stitching
         assert group.stitch_image == '260819_1445_000_G001.poir'
         assert group.num_x_areas == 2
@@ -975,11 +984,32 @@ def test_mpoir_stitch_per_area() -> None:
         for area in group.areas:
             assert area.poir_file is not None
         # stitch image first, then 4 per-area tiles
-        names = list(mpoir)
+        names = list(omp2info)
         assert names[0] == '260819_1445_000_G001.poir'
         assert len(names) == 5
         for name in names:
-            assert isinstance(mpoir[name], PoirFile)
+            assert isinstance(omp2info[name], PoirFile)
+
+
+def test_omp2info_tiled() -> None:
+    """Test Omp2infoFile from matl.omp2info file referencing OIR files."""
+    fname = DATA / 'zenodo-13680725/tiles/matl.omp2info'
+    if not fname.exists():
+        pytest.skip(reason=f'{fname} not found')
+    with Omp2infoFile(fname) as omp2info:
+        assert len(omp2info.groups) == 1
+        assert len(omp2info) == 25
+        assert omp2info.filepath == os.path.abspath(fname)
+        assert omp2info.dirname == os.path.abspath(fname.parent)
+        assert omp2info.filename == 'matl.omp2info'
+        assert omp2info.name == fname.parent.name
+        # tiles are OIR files
+        for name in omp2info:
+            assert name.endswith('.oir')
+            assert (fname.parent / name).exists()
+        oir = omp2info[next(iter(omp2info))]
+        assert isinstance(oir, OirFile)
+        assert oir.asarray().shape == oir.shape
 
 
 @pytest.mark.parametrize('memmap', [False, True])
