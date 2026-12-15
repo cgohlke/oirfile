@@ -11,7 +11,7 @@ FluoView fluorescence microscopy software.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.12.12
+:Version: 2026.12.16
 :DOI: `10.5281/zenodo.18916509 <https://doi.org/10.5281/zenodo.18916509>`_
 
 Quickstart
@@ -42,6 +42,12 @@ This revision was tested with the following requirements and dependencies
 
 Revisions
 ---------
+
+2026.12.16
+
+- Add Omp2infoFile class to read matl.omp2info files.
+- Remove matl.omp2info support from MpoirFile (breaking).
+- Add MpoirFile.thumbnail property.
 
 2026.12.12
 
@@ -82,6 +88,8 @@ Revisions
 
 - …
 
+Refer to the CHANGES file for older revisions.
+
 Notes
 -----
 
@@ -115,6 +123,8 @@ while companions contain additional pixel blocks.
 POIR files are ZIP archives containing one or more OIR files.
 MPOIR files are ZIP archives containing a ``matl.omp2info`` tile layout
 file and one POIR file per field of a mosaic acquisition.
+Standalone ``matl.omp2info`` files may reference OIR or POIR files in the
+same directory.
 
 This library is not feature-complete. Writing OIR files, compressed pixel
 data, and stitching mosaic tiles are not supported.
@@ -132,16 +142,22 @@ Import functions and classes used in these examples:
 
 .. code-block:: python
 
-    >>> from oirfile import OirFile
+    >>> from oirfile import METADATA, MpoirFile, OirFile, Omp2infoFile, PoirFile
 
-Read an image and metadata from an OIR file:
+Read image, reference, and metadata from an OIR file:
 
 .. code-block:: python
 
     >>> with OirFile('tests/data/Test.oir') as oir:
-    ...     xml_metadata = oir.xml_metadata
+    ...     print(oir)
+    ...     xml_metadata = oir.xml_metadata  # dict of XML str lists by block type
+    ...     xml = xml_metadata[METADATA.LSMIMAGE][0]  # one XML string
     ...     oir.asxarray()
+    ...     oir.reference.asarray()
     ...
+    <OirFile 'Test.oir' (Z: 10, C: 4, Y: 640, X: 640) uint16>
+      path: ...Test.oir
+      <OirReference (C: 4, Y: 640, X: 640) uint16>
     <xarray.DataArray 'Test.oir' (Z: 10, C: 4, Y: 640, X: 640)> Size: 33MB
     array([[[[...]]]],
           shape=(10, 4, 640, 640), dtype=uint16)
@@ -156,6 +172,58 @@ Read an image and metadata from an OIR file:
         datetime:             2020-12-23T14:44:50.939+13:00
         ...
         channel_wavelengths:  {'CH1': (None, None), 'CH2': (500.0, 600.0),...
+    array([[[...]]],
+          shape=(4, 640, 640), dtype=uint16)
+
+Access an OIR file in a POIR archive:
+
+.. code-block:: python
+
+    >>> with PoirFile('tests/data/stitch.poir') as poir:
+    ...     print(poir)
+    ...     oir = poir[next(iter(poir))]
+    ...     oir.sizes
+    ...
+    <PoirFile 'stitch.poir' (2 OIR files)>
+      Stitch_A01_G001^XY_Camera.oir
+      Stitch_A01_G001_0001^3D_LSM.oir
+    {'S': 3, 'Y': 1741, 'X': 1741}
+
+Access an OIR file in an MPOIR archive:
+
+.. code-block:: python
+
+    >>> with MpoirFile(
+    ...     'tests/data/zenodo-22017632/07_multi_position'
+    ...     '/multi_position_3_fields.mpoir'
+    ... ) as mpoir:
+    ...     print(mpoir)
+    ...     xml = mpoir.xml_metadata
+    ...     poir = mpoir[next(iter(mpoir))]
+    ...     oir = poir[next(iter(poir))]
+    ...     oir.sizes
+    <MpoirFile 'multi_position_3_fields.mpoir' (3 files, 3 groups)>
+      260818_1738_005_X001_Y001_G001_A001.poir
+      ...
+      260818_1738_007_X001_Y001_G003_A001.poir
+    {'C': 3, 'Y': 1024, 'X': 1024}
+
+Access an OIR file listed in a ``matl.omp2info`` tile layout file:
+
+.. code-block:: python
+
+    >>> with Omp2infoFile(
+    ...     'tests/data/zenodo-13680725/tiles/matl.omp2info'
+    ... ) as omp2info:
+    ...     print(omp2info)
+    ...     xml = omp2info.xml_metadata
+    ...     oir = omp2info[next(iter(omp2info))]
+    ...     oir.sizes
+    <Omp2infoFile 'tiles' (25 files, 1 groups)>
+      tiling-sample-brain-section_A01_G001_0001.oir
+      ...
+      tiling-sample-brain-section_A01_G001_0025.oir
+    {'Z': 53, 'C': 2, 'Y': 512, 'X': 512}
 
 View the image and metadata in an OIR file from the console::
 
